@@ -1,4 +1,4 @@
-const API_URL = "http://localhost:8080/api";
+const API_URL = `${window.location.protocol}//${window.location.hostname}:8080/api`;
 
 // State
 let quill;
@@ -98,7 +98,7 @@ function switchView(viewName) {
 
 async function loadDashboard() {
     try {
-        const res = await fetch(`${API_URL}/campaigns`);
+        const res = await fetch(`${API_URL}/dashboard`);
         const campaigns = await res.json();
 
         const tbody = document.querySelector("#campaigns-table tbody");
@@ -351,7 +351,7 @@ function setupForms() {
             // we'll just set it to 'uploading' 50% then 'done'.
             selectedFiles.forEach(f => updateFileStatus(f.id, "uploading", 50));
 
-            const res = await fetch(`${API_URL}/email-job`, {
+            const res = await fetch(`${API_URL}/batches`, {
                 method: "POST",
                 body: formData
             });
@@ -432,7 +432,7 @@ async function loadCampaignDetails(id) {
 
 async function internalLoadCampaignDetails(id) {
     try {
-        const res = await fetch(`${API_URL}/email-job/${id}`);
+        const res = await fetch(`${API_URL}/batches/${id}`);
         if (!res.ok) throw new Error("Campaign fetch error");
         const data = await res.json();
 
@@ -500,7 +500,7 @@ async function updateSavedTime(campaignsData = null) {
     try {
         let campaigns = campaignsData;
         if (!campaigns) {
-            const res = await fetch(`${API_URL}/campaigns`);
+            const res = await fetch(`${API_URL}/dashboard`);
             if (!res.ok) return;
             campaigns = await res.json();
         }

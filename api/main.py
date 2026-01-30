@@ -25,7 +25,7 @@ app = FastAPI()
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:8081"],
+    allow_origins=["*"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -100,7 +100,7 @@ def fingerprint(to_email: str, subject: str, body: str, file_sha: str) -> str:
 def health():
     return {"ok": True}
 
-@app.get("/api/campaigns")
+@app.get("/api/dashboard")
 def list_campaigns():
     with engine.begin() as conn:
         campaigns = conn.execute(text("""
@@ -167,7 +167,7 @@ def delete_preset(preset_id: int):
         )
     return {"ok": True}
 
-@app.get("/api/email-job/{campaign_id}")
+@app.get("/api/batches/{campaign_id}")
 def get_campaign(campaign_id: int):
     with engine.begin() as conn:
         c = conn.execute(text("SELECT id, subject, body, created_at FROM campaign WHERE id=:id"), {"id": campaign_id}).fetchone()
@@ -182,7 +182,7 @@ def get_campaign(campaign_id: int):
             "jobs": list(jobs)
         }
 
-@app.post("/api/email-job")
+@app.post("/api/batches")
 async def create_campaign(
     subject: str = Form(...),
     body: str = Form(...),
