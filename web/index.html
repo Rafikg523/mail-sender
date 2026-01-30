@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="pl">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Mail Sender</title>
+</head>
+<body>
+  <div style="max-width:720px;margin:40px auto;font-family:system-ui">
+    <h1>Wysyłka XLSX</h1>
+
+    <form id="f">
+      <div style="margin:12px 0">
+        <label>Tytuł</label><br/>
+        <input name="subject" style="width:100%;padding:10px" required />
+      </div>
+
+      <div style="margin:12px 0">
+        <label>Treść</label><br/>
+        <textarea name="body" style="width:100%;padding:10px;height:160px" required></textarea>
+      </div>
+
+      <div style="margin:12px 0">
+        <label>Pliki .xlsx</label><br/>
+        <input type="file" name="files" multiple accept=".xlsx" required />
+      </div>
+
+      <button type="submit" style="padding:10px 14px">Wyślij</button>
+    </form>
+
+    <pre id="out" style="margin-top:20px;white-space:pre-wrap"></pre>
+  </div>
+
+  <script>
+    const form = document.getElementById("f");
+    const out = document.getElementById("out");
+
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      out.textContent = "Wysyłam...";
+
+      const fd = new FormData(form);
+      const res = await fetch("http://localhost:8080/campaign", { method: "POST", body: fd });
+      const data = await res.json();
+
+      out.textContent = JSON.stringify(data, null, 2);
+
+      if (data.campaign_id) {
+        const st = await fetch(`http://localhost:8080/campaign/${data.campaign_id}`);
+        const stj = await st.json();
+        out.textContent += "\n\nSTATUS:\n" + JSON.stringify(stj, null, 2);
+      }
+    });
+  </script>
+</body>
+</html>
+
