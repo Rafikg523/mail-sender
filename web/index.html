@@ -4,6 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Mail Sender</title>
+  <link rel="icon" href="data:,">
 </head>
 <body>
   <div style="max-width:720px;margin:40px auto;font-family:system-ui">
@@ -40,13 +41,13 @@
       out.textContent = "Wysyłam...";
 
       const fd = new FormData(form);
-      const res = await fetch("http://localhost:8080/campaign", { method: "POST", body: fd });
+      const res = await fetch("http://localhost:8080/api/email-job", { method: "POST", body: fd });
       const data = await res.json();
 
       out.textContent = JSON.stringify(data, null, 2);
 
       if (data.campaign_id) {
-        const st = await fetch(`http://localhost:8080/campaign/${data.campaign_id}`);
+        const st = await fetch(`http://localhost:8080/api/email-job/${data.campaign_id}`);
         const stj = await st.json();
         out.textContent += "\n\nSTATUS:\n" + JSON.stringify(stj, null, 2);
       }

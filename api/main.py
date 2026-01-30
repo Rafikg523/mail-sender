@@ -5,6 +5,7 @@ from datetime import datetime
 from typing import Optional, List
 
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import create_engine, text
 from sqlalchemy.exc import IntegrityError
@@ -21,6 +22,14 @@ redis_conn = Redis.from_url(REDIS_URL)
 q = Queue("mail", connection=redis_conn)
 
 app = FastAPI()
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:8081"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 def init_db():
     with engine.begin() as conn:
@@ -82,7 +91,7 @@ def fingerprint(to_email: str, subject: str, body: str, file_sha: str) -> str:
 def health():
     return {"ok": True}
 
-@app.get("/campaign/{campaign_id}")
+@app.get("/api/email-job/{campaign_id}")
 def get_campaign(campaign_id: int):
     with engine.begin() as conn:
         c = conn.execute(text("SELECT id, subject, body, created_at FROM campaign WHERE id=:id"), {"id": campaign_id}).fetchone()
@@ -97,7 +106,7 @@ def get_campaign(campaign_id: int):
             "jobs": list(jobs)
         }
 
-@app.post("/campaign")
+@app.post("/api/email-job")
 async def create_campaign(
     subject: str = Form(...),
     body: str = Form(...),
