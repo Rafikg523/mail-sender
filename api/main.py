@@ -57,6 +57,15 @@ def init_db():
           sent_at TIMESTAMP
         );
         """))
+        conn.execute(text("""
+        CREATE TABLE IF NOT EXISTS presets (
+          id SERIAL PRIMARY KEY,
+          name TEXT NOT NULL,
+          subject TEXT NOT NULL,
+          body TEXT NOT NULL,
+          created_at TIMESTAMP NOT NULL DEFAULT NOW()
+        );
+        """))
 
 @app.on_event("startup")
 def on_startup():
@@ -89,6 +98,73 @@ def fingerprint(to_email: str, subject: str, body: str, file_sha: str) -> str:
 
 @app.get("/health")
 def health():
+    return {"ok": True}
+
+@app.get("/api/campaigns")
+def list_campaigns():
+    with engine.begin() as conn:
+        campaigns = conn.execute(text("""
+            SELECT 
+                c.id, 
+                c.subject, 
+                c.created_at,
+                COUNT(j.id) as total_jobs,
+                COUNT(CASE WHEN j.status = 'sent' THEN 1 END) as sent_jobs,
+                COUNT(CASE WHEN j.status = 'failed' THEN 1 END) as failed_jobs
+            FROM campaign c
+            LEFT JOIN email_job j ON c.id = j.campaign_id
+            GROUP BY c.id
+            ORDER BY c.created_at DESC
+        """)).mappings().all()
+        return [dict(c) for c in campaigns]
+
+@app.get("/api/history")
+def get_history(email: str):
+    with engine.begin() as conn:
+        jobs = conn.execute(text("""
+            SELECT 
+                j.id, 
+                j.campaign_id, 
+                c.subject, 
+                j.status, 
+                j.sent_at, 
+                j.created_at
+            FROM email_job j
+            JOIN campaign c ON j.campaign_id = c.id
+            WHERE j.to_email = :email
+            ORDER BY j.created_at DESC
+        """), {"email": email}).mappings().all()
+        return [dict(j) for j in jobs]
+
+from pydantic import BaseModel
+
+class PresetCreate(BaseModel):
+    name: str
+    subject: str
+    body: str
+
+@app.get("/api/presets")
+def list_presets():
+    with engine.begin() as conn:
+        presets = conn.execute(text("SELECT id, name, subject, body, created_at FROM presets ORDER BY name")).mappings().all()
+        return [dict(p) for p in presets]
+
+@app.post("/api/presets")
+def create_preset(p: PresetCreate):
+    with engine.begin() as conn:
+        conn.execute(
+            text("INSERT INTO presets (name, subject, body) VALUES (:name, :subject, :body)"),
+            {"name": p.name, "subject": p.subject, "body": p.body}
+        )
+    return {"ok": True}
+
+@app.delete("/api/presets/{preset_id}")
+def delete_preset(preset_id: int):
+    with engine.begin() as conn:
+        conn.execute(
+            text("DELETE FROM presets WHERE id = :id"),
+            {"id": preset_id}
+        )
     return {"ok": True}
 
 @app.get("/api/email-job/{campaign_id}")

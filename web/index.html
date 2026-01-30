@@ -1,58 +1,188 @@
 <!doctype html>
 <html lang="pl">
+
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Mail Sender</title>
   <link rel="icon" href="data:,">
+
+  <!-- Fonts -->
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+
+  <!-- Quill CSS -->
+  <link href="https://cdn.quilljs.com/1.3.6/quill.snow.css" rel="stylesheet">
+
+  <link rel="stylesheet" href="style.css">
 </head>
+
 <body>
-  <div style="max-width:720px;margin:40px auto;font-family:system-ui">
-    <h1>Wysyłka XLSX</h1>
 
-    <form id="f">
-      <div style="margin:12px 0">
-        <label>Tytuł</label><br/>
-        <input name="subject" style="width:100%;padding:10px" required />
+  <div class="app-container">
+    <!-- Sidebar -->
+    <aside class="sidebar">
+      <div class="logo">
+        <img src="logo.png" alt="Logo" style="height: 32px; width: auto; display: none;"
+          onload="this.style.display='block'; this.previousElementSibling.style.display='none'">
+        <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none"
+          stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"></path>
+          <polyline points="22,6 12,13 2,6"></polyline>
+        </svg>
+        Mail Sender
       </div>
 
-      <div style="margin:12px 0">
-        <label>Treść</label><br/>
-        <textarea name="body" style="width:100%;padding:10px;height:160px" required></textarea>
+      <nav>
+        <a class="nav-item" data-target="newCampaign">
+          + Nowa wiadomość
+        </a>
+        <a class="nav-item active" data-target="dashboard">
+          Historia wiadomości
+        </a>
+        <a class="nav-item" data-target="history">
+          Historia Adresata
+        </a>
+      </nav>
+    </aside>
+
+    <!-- Main Content -->
+    <main class="main-content">
+
+      <!-- Dashboard View -->
+      <div id="view-dashboard">
+        <h1>Historia wiadomości</h1>
+        <div class="card">
+          <div class="table-container">
+            <table id="campaigns-table">
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Tytuł</th>
+                  <th>Data Utworzenia</th>
+                  <th>Wysłane</th>
+                  <th>Błędy</th>
+                  <th>Razem</th>
+                </tr>
+              </thead>
+              <tbody>
+                <!-- Rows injected by JS -->
+              </tbody>
+            </table>
+          </div>
+        </div>
       </div>
 
-      <div style="margin:12px 0">
-        <label>Pliki .xlsx</label><br/>
-        <input type="file" name="files" multiple accept=".xlsx" required />
+      <!-- New Campaign View -->
+      <div id="view-new-campaign" class="hidden">
+        <h1>Nowa wiadomość</h1>
+
+        <div class="card">
+          <form id="form-campaign">
+
+            <div class="form-group">
+              <label>Tytuł Wiadomości</label>
+              <input type="text" name="subject" required placeholder="Wpisz temat wiadomości...">
+            </div>
+
+            <div class="form-group">
+              <label>Treść Wiadomości</label>
+              <div id="editor"></div>
+              <div class="flex mt-4" style="justify-content: flex-end; gap: 10px;">
+                <button type="button" id="btn-load-preset" class="btn btn-outline" style="font-size: 0.8rem;">Wczytaj
+                  szablon</button>
+                <button type="button" id="btn-save-preset" class="btn btn-outline" style="font-size: 0.8rem;">Zapisz
+                  obecną treść</button>
+              </div>
+            </div>
+
+            <div class="form-group">
+              <label>Lista Odbiorców (.xlsx)</label>
+              <div
+                style="border: 2px dashed var(--border); padding: 2rem; text-align: center; border-radius: var(--radius);">
+                <input type="file" name="files" multiple accept=".xlsx" required style="width: auto; border: none;">
+                <p style="color: var(--text-muted); font-size: 0.875rem; margin-top: 0.5rem;">Obsługuje tylko pliki
+                  .xlsx</p>
+              </div>
+            </div>
+
+            <div style="text-align: right; margin-top: 2rem;">
+              <button type="submit" class="btn" style="padding: 0.75rem 2rem; font-size: 1rem;">Wyślij Kampanię</button>
+            </div>
+
+          </form>
+        </div>
       </div>
 
-      <button type="submit" style="padding:10px 14px">Wyślij</button>
-    </form>
+      <!-- History View -->
+      <div id="view-history" class="hidden">
+        <h1>Historia Adresata</h1>
 
-    <pre id="out" style="margin-top:20px;white-space:pre-wrap"></pre>
+        <div class="card">
+          <div class="flex mb-4">
+            <input type="text" id="history-search" placeholder="Wpisz adres e-mail (np. jan@example.com)...">
+            <button id="btn-search" class="btn">Szukaj</button>
+          </div>
+
+          <div class="table-container">
+            <table id="history-table">
+              <thead>
+                <tr>
+                  <th>Job ID</th>
+                  <th>Temat Kampanii</th>
+                  <th>Status</th>
+                  <th>Wysłano</th>
+                  <th>Utworzono</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td colspan="5" style="text-align: center; color: var(--text-muted);">Wpisz e-mail i kliknij szukaj
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+    </main>
   </div>
 
-  <script>
-    const form = document.getElementById("f");
-    const out = document.getElementById("out");
+  <!-- Modal -->
+  <div id="preset-modal" class="modal hidden">
+    <div class="modal-content">
+      <div class="flex" style="justify-content: space-between; margin-bottom: 1rem;">
+        <h2>Wybierz szablon</h2>
+        <span class="close-modal" style="cursor:pointer; font-size:1.5rem;">&times;</span>
+      </div>
+      <div id="preset-list" class="list-group">
+        <!-- Presets injected here -->
+      </div>
+    </div>
+  </div>
 
-    form.addEventListener("submit", async (e) => {
-      e.preventDefault();
-      out.textContent = "Wysyłam...";
+  <!-- Save Modal -->
+  <div id="save-modal" class="modal hidden">
+    <div class="modal-content">
+      <div class="flex" style="justify-content: space-between; margin-bottom: 1rem;">
+        <h2>Zapisz szablon</h2>
+        <span class="close-save-modal" style="cursor:pointer; font-size:1.5rem;">&times;</span>
+      </div>
+      <div class="form-group">
+        <label>Nazwa szablonu</label>
+        <input type="text" id="preset-name-input" placeholder="Np. Oferta standardowa">
+      </div>
+      <div style="text-align: right; margin-top: 1rem;">
+        <button id="btn-confirm-save" class="btn">Zapisz</button>
+      </div>
+    </div>
+  </div>
 
-      const fd = new FormData(form);
-      const res = await fetch("http://localhost:8080/api/email-job", { method: "POST", body: fd });
-      const data = await res.json();
-
-      out.textContent = JSON.stringify(data, null, 2);
-
-      if (data.campaign_id) {
-        const st = await fetch(`http://localhost:8080/api/email-job/${data.campaign_id}`);
-        const stj = await st.json();
-        out.textContent += "\n\nSTATUS:\n" + JSON.stringify(stj, null, 2);
-      }
-    });
-  </script>
+  <!-- Quill JS -->
+  <script src="https://cdn.quilljs.com/1.3.6/quill.js"></script>
+  <script src="app.js"></script>
 </body>
-</html>
 
+</html>
