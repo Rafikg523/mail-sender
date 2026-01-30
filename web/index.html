@@ -41,10 +41,13 @@
         <a class="nav-item active" data-target="dashboard">
           Historia wiadomości
         </a>
-        <a class="nav-item" data-target="history">
-          Historia Adresata
-        </a>
+
       </nav>
+
+      <div id="saved-time-container"
+        style="margin-top: auto; color: var(--success); font-weight: 600; font-size: 0.9rem;">
+        Zaoszczędzono <span id="saved-time-value">0 s</span>
+      </div>
     </aside>
 
     <!-- Main Content -->
@@ -52,7 +55,7 @@
 
       <!-- Dashboard View -->
       <div id="view-dashboard">
-        <h1>Historia wiadomości</h1>
+        <h1>Historia zadań</h1>
         <div class="card">
           <div class="table-container">
             <table id="campaigns-table">
@@ -99,16 +102,18 @@
 
             <div class="form-group">
               <label>Lista Odbiorców (.xlsx)</label>
-              <div
-                style="border: 2px dashed var(--border); padding: 2rem; text-align: center; border-radius: var(--radius);">
-                <input type="file" name="files" multiple accept=".xlsx" required style="width: auto; border: none;">
-                <p style="color: var(--text-muted); font-size: 0.875rem; margin-top: 0.5rem;">Obsługuje tylko pliki
-                  .xlsx</p>
+              <div id="file-list-container" class="mb-4">
+                <!-- File items will be injected here -->
+              </div>
+              <div class="file-drop-area" id="drop-area">
+                <input type="file" name="files" id="file-input" multiple accept=".xlsx">
+                <p>Kliknij lub przeciągnij pliki .xlsx tutaj</p>
               </div>
             </div>
 
             <div style="text-align: right; margin-top: 2rem;">
-              <button type="submit" class="btn" style="padding: 0.75rem 2rem; font-size: 1rem;">Wyślij Kampanię</button>
+              <button type="submit" class="btn warning" style="padding: 0.75rem 2rem; font-size: 1rem;">Wyślij
+                maile</button>
             </div>
 
           </form>
@@ -116,31 +121,35 @@
       </div>
 
       <!-- History View -->
-      <div id="view-history" class="hidden">
-        <h1>Historia Adresata</h1>
+
+
+      <!-- Campaign Details View -->
+      <div id="view-campaign-details" class="hidden">
+        <div class="flex" style="justify-content: space-between; align-items: center; margin-bottom: 1rem;">
+          <h1>Status Zadania <span id="campaign-detail-id" style="color: var(--primary);">#</span></h1>
+          <button id="btn-refresh-campaign" class="btn btn-outline">Odśwież</button>
+        </div>
+
+        <div class="card mb-4">
+          <h2 id="campaign-detail-subject" style="font-size: 1.25rem; margin-bottom: 0.5rem;">Draft</h2>
+          <p id="campaign-detail-stats" class="text-muted">Szczegóły...</p>
+        </div>
 
         <div class="card">
-          <div class="flex mb-4">
-            <input type="text" id="history-search" placeholder="Wpisz adres e-mail (np. jan@example.com)...">
-            <button id="btn-search" class="btn">Szukaj</button>
-          </div>
-
           <div class="table-container">
-            <table id="history-table">
+            <table id="campaign-jobs-table">
               <thead>
                 <tr>
                   <th>Job ID</th>
-                  <th>Temat Kampanii</th>
+                  <th>Adresat</th>
                   <th>Status</th>
+                  <th>Plik</th>
+                  <th>Ostatni Błąd</th>
                   <th>Wysłano</th>
-                  <th>Utworzono</th>
                 </tr>
               </thead>
               <tbody>
-                <tr>
-                  <td colspan="5" style="text-align: center; color: var(--text-muted);">Wpisz e-mail i kliknij szukaj
-                  </td>
-                </tr>
+                <!-- Jobs injected by JS -->
               </tbody>
             </table>
           </div>
