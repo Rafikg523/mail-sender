@@ -186,8 +186,18 @@ def get_campaign(campaign_id: int):
 async def create_campaign(
     subject: str = Form(...),
     body: str = Form(...),
-    files: List[UploadFile] = File(...)
+    files: List[UploadFile] = File(...),
+    file_emails: Optional[str] = Form(None)  # JSON string: {"filename": "email"}
 ):
+    import json
+    
+    custom_emails = {}
+    if file_emails:
+        try:
+            custom_emails = json.loads(file_emails)
+        except json.JSONDecodeError:
+            pass
+
     if not files:
         raise HTTPException(400, "Brak plików")
     for f in files:
@@ -208,25 +218,31 @@ async def create_campaign(
     job_ids = []
 
     for f in files:
-        try:
-            base = sanitize_base(f.filename)
-        except ValueError as e:
-            with engine.begin() as conn:
-                conn.execute(text("""
-                  INSERT INTO email_job(campaign_id, to_email, file_path, file_sha256, fingerprint, status, last_error)
-                  VALUES(:cid, :to, :fp, :sha, :finger, 'failed', :err)
-                """), {
-                    "cid": campaign_id,
-                    "to": "invalid",
-                    "fp": f"invalid:{f.filename}",
-                    "sha": "invalid",
-                    "finger": hashlib.sha256(f"invalid:{campaign_id}:{f.filename}".encode()).hexdigest(),
-                    "err": str(e)
-                })
-            skipped += 1
-            continue
+        # Check if we have a custom email for this file
+        custom_email = custom_emails.get(f.filename)
 
-        to_email = f"{base}@{DOMAIN}"
+        if custom_email:
+            to_email = custom_email
+        else:
+            try:
+                base = sanitize_base(f.filename)
+                to_email = f"{base}@{DOMAIN}"
+            except ValueError as e:
+                with engine.begin() as conn:
+                    conn.execute(text("""
+                      INSERT INTO email_job(campaign_id, to_email, file_path, file_sha256, fingerprint, status, last_error)
+                      VALUES(:cid, :to, :fp, :sha, :finger, 'failed', :err)
+                    """), {
+                        "cid": campaign_id,
+                        "to": "invalid",
+                        "fp": f"invalid:{f.filename}",
+                        "sha": "invalid",
+                        "finger": hashlib.sha256(f"invalid:{campaign_id}:{f.filename}".encode()).hexdigest(),
+                        "err": str(e)
+                    })
+                skipped += 1
+                continue
+
         save_path = os.path.join(campaign_dir, f.filename)
 
         content = await f.read()

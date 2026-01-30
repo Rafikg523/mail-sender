@@ -3,12 +3,16 @@ const API_URL = "http://localhost:8080/api";
 // State
 let quill;
 let currentView = "newCampaign";
+let modal, presetList;
+let updateCampaignInterval = null;
+let totalSavedSeconds = 0;
 
 // DOM Elements
 const views = {
     dashboard: document.getElementById("view-dashboard"),
     newCampaign: document.getElementById("view-new-campaign"),
-    history: document.getElementById("view-history"),
+
+    campaignDetails: document.getElementById("view-campaign-details"),
 };
 
 const navItems = document.querySelectorAll(".nav-item");
@@ -18,8 +22,18 @@ document.addEventListener("DOMContentLoaded", () => {
     initQuill();
     setupNavigation();
     switchView("newCampaign");
+
+    // Saved Time Init
+    const cachedSaved = localStorage.getItem('savedSeconds');
+    if (cachedSaved) {
+        totalSavedSeconds = parseInt(cachedSaved, 10);
+        renderSavedTime(totalSavedSeconds);
+    }
+    updateSavedTime();
+
     // loadPresets();
     setupForms();
+    setupCampaignDetails();
 
     // Init Modal references
     modal = document.getElementById("preset-modal");
@@ -30,6 +44,8 @@ document.addEventListener("DOMContentLoaded", () => {
     }
     window.onclick = (e) => {
         if (e.target == modal) modal.classList.add("hidden");
+        // saveModal is defined later, but effectively available when this runs
+        if (typeof saveModal !== 'undefined' && e.target == saveModal) saveModal.classList.add("hidden");
     }
 });
 
@@ -71,6 +87,11 @@ function switchView(viewName) {
 
     currentView = viewName;
 
+    if (updateCampaignInterval) {
+        clearInterval(updateCampaignInterval);
+        updateCampaignInterval = null;
+    }
+
     if (viewName === "dashboard") loadDashboard();
     // if (viewName === "newCampaign") loadPresets();
 }
@@ -82,7 +103,7 @@ async function loadDashboard() {
 
         const tbody = document.querySelector("#campaigns-table tbody");
         tbody.innerHTML = campaigns.map(c => `
-      <tr>
+      <tr onclick="switchView('campaignDetails'); loadCampaignDetails(${c.id})" style="cursor: pointer; transition: background 0.2s;" onmouseover="this.style.background='var(--bg)'" onmouseout="this.style.background='transparent'">
         <td>${c.id}</td>
         <td>${c.subject}</td>
         <td>${new Date(c.created_at).toLocaleString()}</td>
@@ -90,21 +111,17 @@ async function loadDashboard() {
         <td><span class="badge badge-failed">${c.failed_jobs}</span></td>
         <td>${c.total_jobs}</td>
       </tr>
+
     `).join("");
+
+        updateSavedTime(campaigns);
+
     } catch (err) {
         console.error("Failed to load campaigns", err);
     }
 }
 
-const modal = document.getElementById("preset-modal");
-const presetList = document.getElementById("preset-list");
-const closeModal = document.querySelector(".close-modal");
 
-closeModal.onclick = () => modal.classList.add("hidden");
-window.onclick = (e) => {
-    if (e.target == modal) modal.classList.add("hidden");
-    if (saveModal && e.target == saveModal) saveModal.classList.add("hidden");
-}
 
 async function loadPresets() {
     try {
@@ -214,68 +231,308 @@ function openPresetModal() {
     loadPresets();
 }
 
-async function searchHistory() {
-    const email = document.getElementById("history-search").value;
-    if (!email) return;
 
-    try {
-        const res = await fetch(`${API_URL}/history?email=${encodeURIComponent(email)}`);
-        const jobs = await res.json();
-
-        const tbody = document.querySelector("#history-table tbody");
-        if (jobs.length === 0) {
-            tbody.innerHTML = '<tr><td colspan="5" style="text-align:center">Brak wyników</td></tr>';
-            return;
-        }
-
-        tbody.innerHTML = jobs.map(j => `
-      <tr>
-        <td>${j.id}</td>
-        <td>${j.subject}</td>
-        <td>
-          <span class="badge badge-${j.status === 'sent' ? 'success' : (j.status === 'failed' ? 'failed' : 'pending')}">
-            ${j.status}
-          </span>
-        </td>
-        <td>${j.sent_at ? new Date(j.sent_at).toLocaleString() : '-'}</td>
-        <td>${new Date(j.created_at).toLocaleString()}</td>
-      </tr>
-    `).join("");
-    } catch (err) {
-        console.error("Search failed", err);
-    }
-}
 
 function setupForms() {
     // Campaign Form
-    document.getElementById("form-campaign").addEventListener("submit", async (e) => {
-        e.preventDefault();
-        const btn = e.target.querySelector('button[type="submit"]');
-        btn.disabled = true;
-        btn.textContent = "Wysyłanie...";
+    const formCampaign = document.getElementById("form-campaign");
+    const fileInput = document.getElementById("file-input");
+    const fileListContainer = document.getElementById("file-list-container");
+    let selectedFiles = []; // Array of { id, file, email, status, progress }
 
-        const fd = new FormData(e.target);
-        fd.append("body", quill.root.innerHTML);
+    // File Input Change
+    fileInput.addEventListener("change", (e) => {
+        handleFiles(e.target.files);
+        fileInput.value = ""; // reset to allow selecting same file again
+    });
+
+    function handleFiles(files) {
+        Array.from(files).forEach(file => {
+            // Generate a unique ID
+            const id = Date.now() + Math.random().toString(36).substring(7);
+            // Default email logic: filename base
+            const base = file.name.replace(/\.[^/.]+$/, "");
+            const email = `${base}@gmail.com`; // Default domain hardcoded for UI suggestion
+
+            selectedFiles.push({
+                id,
+                file,
+                email,
+                status: 'pending',
+                progress: 0
+            });
+        });
+        renderFileList();
+    }
+
+    window.removeFile = (id) => {
+        selectedFiles = selectedFiles.filter(f => f.id !== id);
+        renderFileList();
+    };
+
+    window.updateFileEmail = (id, newEmail) => {
+        const f = selectedFiles.find(f => f.id === id);
+        if (f) f.email = newEmail;
+    };
+
+    function renderFileList() {
+        if (selectedFiles.length === 0) {
+            fileListContainer.innerHTML = "";
+            return;
+        }
+
+        // Build Table
+        // Using style --progress for loading state
+        const rows = selectedFiles.map(f => `
+            <tr id="file-${f.id}" style="--progress: ${f.progress}%;">
+                <td class="col-name">
+                    <div class="file-name-wrapper">
+                        <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" viewBox="0 0 16 16" style="flex-shrink:0;">
+                            <path d="M14 14V4.5L9.5 0H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2zM9.5 3A1.5 1.5 0 0 0 11 4.5h2V14a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V2a1 1 0 0 1 1-1h5.5v2z"/>
+                        </svg>
+                        <span title="${f.file.name}">${f.file.name}</span>
+                        <small class="text-muted">(${(f.file.size / 1024).toFixed(1)} KB)</small>
+                    </div>
+                </td>
+                <td class="col-email">
+                    <input type="email" class="file-email-input" value="${f.email}" placeholder="Email..." onchange="updateFileEmail('${f.id}', this.value)">
+                </td>
+                <td class="col-action">
+                    <button type="button" class="btn-icon-remove" onclick="removeFile('${f.id}')" title="Usuń plik">
+                        <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
+                        </svg>
+                    </button>
+                </td>
+            </tr>
+        `).join("");
+
+        fileListContainer.innerHTML = `
+            <table class="file-list-table">
+                <tbody>
+                    ${rows}
+                </tbody>
+            </table>
+        `;
+    }
+
+    formCampaign.addEventListener("submit", async (e) => {
+        e.preventDefault();
+
+        const subject = document.querySelector('input[name="subject"]').value;
+        const body = quill.root.innerHTML;
+
+        // Basic validation
+        if (!subject || quill.getText().trim().length === 0) {
+            alert("Uzupełnij temat i treść.");
+            return;
+        }
+
+        if (selectedFiles.length === 0) {
+            alert("Dodaj przynajmniej jeden plik.");
+            return;
+        }
+
+        const formData = new FormData();
+        formData.append("subject", subject);
+        formData.append("body", body);
+
+        const fileEmails = {};
+        selectedFiles.forEach(f => {
+            formData.append("files", f.file);
+            fileEmails[f.file.name] = f.email;
+            updateFileStatus(f.id, "uploading", 10);
+        });
+
+        formData.append("file_emails", JSON.stringify(fileEmails));
 
         try {
-            const res = await fetch(`${API_URL}/email-job`, { method: "POST", body: fd });
+            // Because fetch doesn't report granular upload progress easily, 
+            // we'll just set it to 'uploading' 50% then 'done'.
+            selectedFiles.forEach(f => updateFileStatus(f.id, "uploading", 50));
+
+            const res = await fetch(`${API_URL}/email-job`, {
+                method: "POST",
+                body: formData
+            });
+
+            if (!res.ok) {
+                const errData = await res.json().catch(() => ({}));
+                throw new Error(errData.detail || "Server error");
+            }
+
             const data = await res.json();
-            alert(`Kampania utworzona! ID: ${data.campaign_id}, Utworzono: ${data.created_jobs}, Pominięto: ${data.skipped_jobs}`);
-            e.target.reset();
+            // alert(`Zlecono wysyłanie! Zakolejkowano: ${data.created_jobs}, Pominięto: ${data.skipped_jobs}`);
+
+            // Switch to details view
+            switchView("campaignDetails");
+            loadCampaignDetails(data.campaign_id);
+
+            // Clear form
+            selectedFiles = [];
+            renderFileList();
+            document.querySelector('input[name="subject"]').value = "";
             quill.setContents([]);
-            switchView("dashboard");
         } catch (err) {
-            alert("Wystąpił błąd podczas tworzenia kampanii.");
             console.error(err);
-        } finally {
-            btn.disabled = false;
-            btn.textContent = "Wyślij Kampanię";
+            alert("Błąd podczas wysyłania: " + err.message);
         }
     });
 
+    function updateFileStatus(id, status, progress) {
+        const row = document.getElementById(`file-${id}`);
+        if (!row) return;
+
+        if (status === 'uploading') {
+            row.style.setProperty('--progress', `${progress}%`);
+            row.classList.add('uploading');
+        } else if (status === 'done') {
+            row.style.setProperty('--progress', `100%`);
+            row.classList.remove('uploading');
+            row.classList.add('done'); // Could change color green
+        }
+    }
+
     // History Search
-    // History Search
-    document.getElementById("btn-search").addEventListener("click", searchHistory);
+
     document.getElementById("btn-save-preset").addEventListener("click", openSaveModal);
     document.getElementById("btn-load-preset").addEventListener("click", openPresetModal);
+}
+
+let currentCampaignId = null;
+
+function setupCampaignDetails() {
+    document.getElementById("btn-refresh-campaign").onclick = () => {
+        if (currentCampaignId) loadCampaignDetails(currentCampaignId);
+    };
+}
+
+async function loadCampaignDetails(id) {
+    currentCampaignId = id;
+
+    // Clear previous state only if it's a fresh load (not a background update)
+    // We can rely on whether updateCampaignInterval is set or we can just always clear if we are starting polling
+    // But better UX: if this is called from switchView, clear. If from interval, don't clear.
+    // However, simplest logic: always clear initially if we are switching to it.
+    // The interval will just call 'fetch' part.
+
+    // Let's split this. internalLoadCampaignDetails that doesn't clear UI
+
+    if (updateCampaignInterval) clearInterval(updateCampaignInterval);
+    updateCampaignInterval = setInterval(() => internalLoadCampaignDetails(id), 2000);
+
+    // Initial load
+    document.querySelector("#campaign-jobs-table tbody").innerHTML = '<tr><td colspan="6" style="text-align:center">Ładowanie...</td></tr>';
+    document.getElementById("campaign-detail-id").innerText = `#${id}`;
+    document.getElementById("campaign-detail-subject").innerText = "Ładowanie...";
+    document.getElementById("campaign-detail-stats").innerText = "";
+
+    internalLoadCampaignDetails(id);
+}
+
+async function internalLoadCampaignDetails(id) {
+    try {
+        const res = await fetch(`${API_URL}/email-job/${id}`);
+        if (!res.ok) throw new Error("Campaign fetch error");
+        const data = await res.json();
+
+        const { campaign, jobs } = data; // jobs is array
+
+        document.getElementById("campaign-detail-subject").innerText = campaign.subject;
+
+        // Calculate stats
+        const total = jobs.length;
+        const sent = jobs.filter(j => j.status === 'sent').length;
+        const failed = jobs.filter(j => j.status === 'failed').length;
+        const pending = jobs.filter(j => j.status === 'pending').length;
+
+        document.getElementById("campaign-detail-stats").innerText =
+            `Wysłano: ${sent} | Błędy: ${failed} | Oczekuje: ${pending} | Razem: ${total}`;
+
+        const tbody = document.querySelector("#campaign-jobs-table tbody");
+        if (jobs.length === 0) {
+            tbody.innerHTML = '<tr><td colspan="6" style="text-align:center">Brak zadań w tej kampanii</td></tr>';
+            return;
+        }
+
+        tbody.innerHTML = jobs.map(j => {
+            let statusLabel = j.status;
+            let badgeClass = "pending";
+
+            if (j.status === 'sent') {
+                statusLabel = "Wysłano";
+                badgeClass = "success";
+            } else if (j.status === 'failed') {
+                statusLabel = "Błąd";
+                badgeClass = "failed";
+            } else if (j.status === 'sending') {
+                statusLabel = "Wysyłanie...";
+                badgeClass = "warning";
+            } else {
+                statusLabel = "Oczekuje";
+                badgeClass = "pending";
+            }
+
+            return `
+            <tr>
+                <td>${j.id}</td>
+                <td>${j.to_email}</td>
+                <td>
+                    <span class="badge badge-${badgeClass}">
+                        ${statusLabel}
+                    </span>
+                    ${j.status === 'sending' || j.status === 'failed' ? `<small style="display:block; font-size:0.7em">Próba: ${j.attempts}</small>` : ''}
+                </td>
+                <td style="font-size:0.8rem; color:#666;">${j.file_path.split('/').pop()}</td>
+                <td style="color:var(--danger); font-size:0.85rem;">${j.last_error || '-'}</td>
+                <td>${j.sent_at ? new Date(j.sent_at).toLocaleTimeString() : '-'}</td>
+            </tr>
+        `;
+        }).join("");
+
+    } catch (err) {
+        console.error(err);
+        document.querySelector("#campaign-jobs-table tbody").innerHTML = '<tr><td colspan="6" style="text-align:center; color:red">Błąd ładowania danych kampanii</td></tr>';
+    }
+}
+
+async function updateSavedTime(campaignsData = null) {
+    try {
+        let campaigns = campaignsData;
+        if (!campaigns) {
+            const res = await fetch(`${API_URL}/campaigns`);
+            if (!res.ok) return;
+            campaigns = await res.json();
+        }
+
+        // Count all sent jobs
+        const totalSent = campaigns.reduce((acc, c) => acc + (c.sent_jobs || 0), 0);
+
+        // Calculate saved seconds (20s per email)
+        totalSavedSeconds = totalSent * 20;
+
+        // Save to variable/storage as requested
+        localStorage.setItem('savedSeconds', totalSavedSeconds);
+
+        renderSavedTime(totalSavedSeconds);
+    } catch (err) {
+        console.error("Failed to update saved time", err);
+    }
+}
+
+function renderSavedTime(seconds) {
+    const el = document.getElementById("saved-time-value");
+    if (!el) return;
+
+    let text = "";
+    if (seconds < 60) {
+        text = `${seconds} s`;
+    } else if (seconds < 3600) {
+        text = `${Math.floor(seconds / 60)} min`;
+    } else if (seconds < 86400) {
+        text = `${Math.floor(seconds / 3600)} h`;
+    } else {
+        text = `${Math.floor(seconds / 86400)} dni`;
+    }
+    el.innerText = text;
 }
