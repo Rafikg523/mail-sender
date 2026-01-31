@@ -72,7 +72,7 @@ Aplikacja automatycznie usuwa kampanie i pliki starsze niż `RETENTION_DAYS` (do
 Aby wyczyścić całą historię natychmiast, możesz uruchomić skrypt czyszczący z ustawionym limitem 0 dni wewnątrz kontenera API:
 
 ```bash
-docker-compose run --rm -e RETENTION_DAYS=0 api python -c "from main import cleanup_old_data, init_db; init_db(); cleanup_old_data()"
+docker compose run --rm -e RETENTION_DAYS=0 api python -c "from main import cleanup_old_data, init_db; init_db(); cleanup_old_data()"
 ```
 *Uwaga: Powyższa komenda bezpowrotnie usunie wszystkie kampanie i pliki.*
 
