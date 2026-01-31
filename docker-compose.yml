@@ -38,7 +38,7 @@ services:
     volumes:
       - uploads:/data/uploads
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
 
   worker:
     restart: unless-stopped
@@ -58,7 +58,7 @@ services:
     depends_on:
       - api
     ports:
-      - "8081:80"
+      - "127.0.0.1:8081:80"
 
 volumes:
   pgdata:

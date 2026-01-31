@@ -116,6 +116,8 @@ def on_startup():
     cleanup_old_data()
 
 def sanitize_base(name: str) -> str:
+    # First, strip directory components
+    name = os.path.basename(name)
     base = name.rsplit(".", 1)[0]
     if not re.fullmatch(r"[A-Za-z0-9._+-]{1,64}", base):
         raise ValueError("Nieprawidłowa nazwa pliku jako lokalna część e-maila")
