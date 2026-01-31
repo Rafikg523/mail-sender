@@ -6,6 +6,7 @@ let currentView = "newCampaign";
 let modal, presetList;
 let updateCampaignInterval = null;
 let totalSavedSeconds = 0;
+let configuredDomain = "gmail.com"; // default fallback
 
 // DOM Elements
 const views = {
@@ -21,7 +22,9 @@ const navItems = document.querySelectorAll(".nav-item");
 document.addEventListener("DOMContentLoaded", () => {
     initQuill();
     setupNavigation();
+
     switchView("newCampaign");
+    fetchConfig();
 
     // Saved Time Init
     const cachedSaved = localStorage.getItem('savedSeconds');
@@ -33,6 +36,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
     // loadPresets();
     setupForms();
+    setupCCHistory(); // Init CC history
     setupCampaignDetails();
 
     // Init Modal references
@@ -165,6 +169,22 @@ async function loadPresets() {
     }
 }
 
+
+
+async function fetchConfig() {
+    try {
+        const res = await fetch(`${API_URL}/config`);
+        if (res.ok) {
+            const data = await res.json();
+            if (data.domain) {
+                configuredDomain = data.domain;
+            }
+        }
+    } catch (err) {
+        console.error("Failed to fetch config, using default domain", err);
+    }
+}
+
 window.deletePreset = async (id) => {
     if (!confirm("Czy na pewno chcesz usunąć ten szablon?")) return;
 
@@ -274,11 +294,11 @@ function setupForms() {
                     .replace(/ł/g, 'l').replace(/ń/g, 'n').replace(/ó/g, 'o')
                     .replace(/ś/g, 's').replace(/ź/g, 'z').replace(/ż/g, 'z');
 
-                email = `${normalize(rawName)}.${normalize(rawSurname)}@gmail.com`;
+                email = `${normalize(rawName)}.${normalize(rawSurname)}@${configuredDomain}`;
             } else {
                 // Fallback to old logic if pattern not found
                 const base = file.name.replace(/\.[^/.]+$/, "");
-                email = `${base}@gmail.com`;
+                email = `${base}@${configuredDomain}`;
             }
 
             selectedFiles.push({
@@ -347,6 +367,7 @@ function setupForms() {
         e.preventDefault();
 
         const subject = document.querySelector('input[name="subject"]').value;
+        const ccEmails = document.querySelector('input[name="cc_emails"]').value;
         const body = quill.root.innerHTML;
 
         // Basic validation
@@ -362,6 +383,7 @@ function setupForms() {
 
         const formData = new FormData();
         formData.append("subject", subject);
+        formData.append("cc_emails", ccEmails);
         formData.append("body", body);
 
         const fileEmails = {};
@@ -391,6 +413,9 @@ function setupForms() {
             const data = await res.json();
             // alert(`Zlecono wysyłanie! Zakolejkowano: ${data.created_jobs}, Pominięto: ${data.skipped_jobs}`);
 
+            // Save CC to history
+            if (ccEmails) saveCCHistory(ccEmails);
+
             // Switch to details view
             switchView("campaignDetails");
             loadCampaignDetails(data.campaign_id);
@@ -399,6 +424,7 @@ function setupForms() {
             selectedFiles = [];
             renderFileList();
             document.querySelector('input[name="subject"]').value = "";
+            document.querySelector('input[name="cc_emails"]').value = "";
             quill.setContents([]);
         } catch (err) {
             console.error(err);
@@ -571,4 +597,45 @@ function renderSavedTime(seconds) {
         text = `${Math.floor(seconds / 86400)} dni`;
     }
     el.innerText = text;
+}
+el.innerText = text;
+
+
+// CC History Functions
+function setupCCHistory() {
+    const datalist = document.getElementById("cc-history");
+    if (!datalist) return;
+
+    const history = JSON.parse(localStorage.getItem("cc_history") || "[]");
+
+    // Sort by most recently used (although simple array push puts new at end, we might want to reverse)
+    // Let's just show all unique ones.
+    datalist.innerHTML = history.map(email => `<option value="${email}">`).join("");
+}
+
+function saveCCHistory(newEmailStr) {
+    if (!newEmailStr) return;
+
+    // Split by comma in case user typed multiple matching ones manually, 
+    // but usually user types one string. 
+    // We treat the whole string as one "entry" if it's a combo, 
+    // OR we can split and save individual emails. 
+    // The requirement says "proponowało w postaci listy". 
+    // Often CC is a specific group. Let's save the *string* entered if it's not too long, 
+    // or better, split and save unique emails?
+    // If user types "a@b.com, c@d.com", next time they might want just "a@b.com".
+    // Let's save the exact string they typed as a "preset" AND individual emails? 
+    // Simplest approach: Save the exact string as a suggestion.
+
+    let history = JSON.parse(localStorage.getItem("cc_history") || "[]");
+
+    // Remove if exists to push to top
+    history = history.filter(e => e !== newEmailStr);
+    history.unshift(newEmailStr);
+
+    // Limit to 20
+    if (history.length > 20) history = history.slice(0, 20);
+
+    localStorage.setItem("cc_history", JSON.stringify(history));
+    setupCCHistory(); // refresh datalist
 }

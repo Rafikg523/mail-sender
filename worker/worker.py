@@ -31,7 +31,7 @@ def send_email_job(job_id: int):
     with engine.begin() as conn:
         job = conn.execute(text("""
           SELECT j.id, j.to_email, j.file_path, j.status, j.attempts, j.last_error,
-                 c.subject, c.body
+                 c.subject, c.body, c.cc_emails
           FROM email_job j
           JOIN campaign c ON c.id = j.campaign_id
           WHERE j.id = :id
@@ -53,6 +53,8 @@ def send_email_job(job_id: int):
     msg["Subject"] = job["subject"]
     msg["From"] = SMTP_FROM
     msg["To"] = job["to_email"]
+    if job["cc_emails"]:
+        msg["Cc"] = job["cc_emails"]
     msg.set_content(job["body"], subtype="html")
 
     ctype, encoding = mimetypes.guess_type(job["file_path"])
