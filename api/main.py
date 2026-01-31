@@ -6,7 +6,7 @@ from typing import Optional, List
 
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, FileResponse
 from sqlalchemy import create_engine, text
 from sqlalchemy.exc import IntegrityError
 from redis import Redis
@@ -16,6 +16,7 @@ DATABASE_URL = os.environ["DATABASE_URL"]
 REDIS_URL = os.environ["REDIS_URL"]
 UPLOAD_DIR = os.environ.get("UPLOAD_DIR", "/data/uploads")
 DOMAIN = os.environ.get("DOMAIN", "gmail.com")
+RETENTION_DAYS = int(os.environ.get("RETENTION_DAYS", 30))
 
 engine = create_engine(DATABASE_URL, pool_pre_ping=True)
 redis_conn = Redis.from_url(REDIS_URL)
@@ -30,6 +31,47 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+def cleanup_old_data():
+    """Delete campaigns and files older than RETENTION_DAYS"""
+    print(f"Running cleanup for data older than {RETENTION_DAYS} days...")
+    try:
+        with engine.begin() as conn:
+            # Find old campaigns
+            # We use text() explicitly for interval syntax to be safe across dialects (Postgres here)
+            result = conn.execute(text(f"""
+                SELECT id FROM campaign 
+                WHERE created_at < NOW() - INTERVAL '{RETENTION_DAYS} days'
+            """)).fetchall()
+            
+            campaign_ids = [row.id for row in result]
+            
+            if not campaign_ids:
+                print("No old campaigns to clean up.")
+                return
+
+            print(f"Found {len(campaign_ids)} old campaigns to delete: {campaign_ids}")
+
+            # Find associated files to delete
+            # We can't trust the campaign folder structure 100% if we want to be thorough, 
+            # but usually they are in UPLOAD_DIR/{campaign_id}
+            # Also need to check if individual file paths in email_job are elsewhere?
+            # Based on create_campaign: save_path = os.path.join(campaign_dir, f.filename)
+            # So deleting the campaign directory is sufficient.
+            
+            for cid in campaign_ids:
+                 campaign_dir = os.path.join(UPLOAD_DIR, str(cid))
+                 if os.path.exists(campaign_dir):
+                     import shutil
+                     shutil.rmtree(campaign_dir)
+                     print(f"Deleted directory: {campaign_dir}")
+            
+            # Delete from DB (jobs will cascade)
+            conn.execute(text("DELETE FROM campaign WHERE id IN :ids"), {"ids": tuple(campaign_ids)})
+            print("Database cleanup complete.")
+
+    except Exception as e:
+        print(f"Error during cleanup: {e}")
 
 def init_db():
     with engine.begin() as conn:
@@ -71,6 +113,7 @@ def init_db():
 def on_startup():
     os.makedirs(UPLOAD_DIR, exist_ok=True)
     init_db()
+    cleanup_old_data()
 
 def sanitize_base(name: str) -> str:
     base = name.rsplit(".", 1)[0]
@@ -182,6 +225,19 @@ def get_campaign(campaign_id: int):
             "jobs": list(jobs)
         }
 
+@app.get("/api/download/{job_id}")
+def download_file(job_id: int):
+    with engine.begin() as conn:
+        job = conn.execute(text("SELECT file_path FROM email_job WHERE id = :id"), {"id": job_id}).fetchone()
+        if not job:
+            raise HTTPException(404, "Nie znaleziono zadania")
+        
+        if not os.path.exists(job.file_path):
+            raise HTTPException(404, "Plik nie istnieje na serwerze")
+            
+        filename = os.path.basename(job.file_path)
+        return FileResponse(job.file_path, filename=filename)
+
 @app.post("/api/batches")
 async def create_campaign(
     subject: str = Form(...),
@@ -200,9 +256,10 @@ async def create_campaign(
 
     if not files:
         raise HTTPException(400, "Brak plików")
-    for f in files:
-        if not f.filename.lower().endswith(".xlsx"):
-            raise HTTPException(400, f"Dozwolone tylko .xlsx: {f.filename}")
+    # Removed strict .xlsx check to allow other file types (PDF, DOCX, etc.)
+    # for f in files:
+    #     if not f.filename.lower().endswith(".xlsx"):
+    #         raise HTTPException(400, f"Dozwolone tylko .xlsx: {f.filename}")
 
     with engine.begin() as conn:
         campaign_id = conn.execute(

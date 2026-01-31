@@ -57,7 +57,7 @@ def send_email_job(job_id: int):
 
     ctype, encoding = mimetypes.guess_type(job["file_path"])
     if not ctype:
-        ctype = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        ctype = "application/octet-stream"
     maintype, subtype = ctype.split("/", 1)
 
     with open(job["file_path"], "rb") as f:

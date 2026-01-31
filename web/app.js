@@ -439,6 +439,7 @@ async function internalLoadCampaignDetails(id) {
         const { campaign, jobs } = data; // jobs is array
 
         document.getElementById("campaign-detail-subject").innerText = campaign.subject;
+        document.getElementById("campaign-detail-body").innerHTML = campaign.body;
 
         // Calculate stats
         const total = jobs.length;
@@ -483,7 +484,15 @@ async function internalLoadCampaignDetails(id) {
                     </span>
                     ${j.status === 'sending' || j.status === 'failed' ? `<small style="display:block; font-size:0.7em">Próba: ${j.attempts}</small>` : ''}
                 </td>
-                <td style="font-size:0.8rem; color:#666;">${j.file_path.split('/').pop()}</td>
+                <td style="font-size:0.8rem;">
+                    <a href="${API_URL}/download/${j.id}" target="_blank" title="Pobierz plik" style="color: var(--primary); text-decoration: none; display: inline-flex; align-items: center; gap: 4px;">
+                        <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" fill="currentColor" viewBox="0 0 16 16">
+                            <path d="M.5 9.9a.5.5 0 0 1 .5.5v2.5a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-2.5a.5.5 0 0 1 1 0v2.5a2 2 0 0 1-2 2H2a2 2 0 0 1-2-2v-2.5a.5.5 0 0 1 .5-.5z"/>
+                            <path d="M7.646 11.854a.5.5 0 0 0 .708 0l3-3a.5.5 0 0 0-.708-.708L8.5 10.293V1.5a.5.5 0 0 0-1 0v8.793L5.354 8.146a.5.5 0 1 0-.708.708l3 3z"/>
+                        </svg>
+                        ${j.file_path.split('/').pop()}
+                    </a>
+                </td>
                 <td style="color:var(--danger); font-size:0.85rem;">${j.last_error || '-'}</td>
                 <td>${j.sent_at ? new Date(j.sent_at).toLocaleTimeString() : '-'}</td>
             </tr>

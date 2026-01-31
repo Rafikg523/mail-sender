@@ -96,13 +96,14 @@
             </div>
 
             <div class="form-group">
-              <label>Lista Odbiorców (.xlsx)</label>
+              <label>Lista Odbiorców (pliki)</label>
               <div id="file-list-container" class="mb-4">
                 <!-- File items will be injected here -->
               </div>
               <div class="file-drop-area" id="drop-area">
-                <input type="file" name="files" id="file-input" multiple accept=".xlsx">
-                <p>Kliknij lub przeciągnij pliki .xlsx tutaj</p>
+                <input type="file" name="files" id="file-input" multiple
+                  accept=".xlsx,.xls,.doc,.docx,.pdf,.txt,.csv,.png,.jpg,.jpeg">
+                <p>Kliknij lub przeciągnij pliki tutaj (xlsx, pdf, docx, itp.)</p>
               </div>
             </div>
 
@@ -128,6 +129,9 @@
         <div class="card mb-4">
           <h2 id="campaign-detail-subject" style="font-size: 1.25rem; margin-bottom: 0.5rem;">Draft</h2>
           <p id="campaign-detail-stats" class="text-muted">Szczegóły...</p>
+          <hr style="margin: 1rem 0; border: 0; border-top: 1px solid #dfe6e9;">
+          <div id="campaign-detail-body" class="ql-editor"
+            style="padding: 0; max-height: 400px; overflow-y: auto; color: var(--text-color);"></div>
         </div>
 
         <div class="card">
