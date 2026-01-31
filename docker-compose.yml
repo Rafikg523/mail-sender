@@ -1,5 +1,6 @@
 services:
   postgres:
+    restart: unless-stopped
     image: postgres:16-alpine
     environment:
       POSTGRES_DB: ${POSTGRES_DB}
@@ -8,23 +9,25 @@ services:
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      test: [ "CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}" ]
       interval: 5s
       timeout: 3s
       retries: 20
 
   redis:
+    restart: unless-stopped
     image: redis:7-alpine
-    command: ["redis-server", "--appendonly", "yes"]
+    command: [ "redis-server", "--appendonly", "yes" ]
     volumes:
       - redisdata:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: [ "CMD", "redis-cli", "ping" ]
       interval: 5s
       timeout: 3s
       retries: 20
 
   api:
+    restart: unless-stopped
     build: ./api
     env_file: .env
     depends_on:
@@ -38,6 +41,7 @@ services:
       - "8080:8080"
 
   worker:
+    restart: unless-stopped
     build: ./worker
     env_file: .env
     depends_on:
@@ -49,6 +53,7 @@ services:
       - uploads:/data/uploads
 
   web:
+    restart: unless-stopped
     build: ./web
     depends_on:
       - api
