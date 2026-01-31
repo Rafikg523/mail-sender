@@ -80,6 +80,7 @@ def init_db():
           id SERIAL PRIMARY KEY,
           subject TEXT NOT NULL,
           body TEXT NOT NULL,
+          cc_emails TEXT,
           created_at TIMESTAMP NOT NULL DEFAULT NOW()
         );
         """))
@@ -113,6 +114,12 @@ def init_db():
 def on_startup():
     os.makedirs(UPLOAD_DIR, exist_ok=True)
     init_db()
+    # Migration: Add cc_emails if missing
+    try:
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE campaign ADD COLUMN IF NOT EXISTS cc_emails TEXT"))
+    except Exception as e:
+        print(f"Migration warning: {e}")
     cleanup_old_data()
 
 def normalize_polish(text: str) -> str:
@@ -179,6 +186,10 @@ def fingerprint(to_email: str, subject: str, body: str, file_sha: str) -> str:
     h.update(b"\0")
     h.update(file_sha.encode("utf-8"))
     return h.hexdigest()
+
+@app.get("/api/config")
+def get_config():
+    return {"domain": DOMAIN}
 
 @app.get("/health")
 def health():
@@ -283,6 +294,7 @@ def download_file(job_id: int):
 async def create_campaign(
     subject: str = Form(...),
     body: str = Form(...),
+    cc_emails: Optional[str] = Form(None),
     files: List[UploadFile] = File(...),
     file_emails: Optional[str] = Form(None)  # JSON string: {"filename": "email"}
 ):
@@ -304,8 +316,8 @@ async def create_campaign(
 
     with engine.begin() as conn:
         campaign_id = conn.execute(
-            text("INSERT INTO campaign(subject, body) VALUES(:s, :b) RETURNING id"),
-            {"s": subject, "b": body}
+            text("INSERT INTO campaign(subject, body, cc_emails) VALUES(:s, :b, :cc) RETURNING id"),
+            {"s": subject, "b": body, "cc": cc_emails}
         ).scalar_one()
 
     campaign_dir = os.path.join(UPLOAD_DIR, str(campaign_id))
