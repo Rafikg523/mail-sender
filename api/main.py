@@ -115,12 +115,51 @@ def on_startup():
     init_db()
     cleanup_old_data()
 
-def sanitize_base(name: str) -> str:
-    # First, strip directory components
+def normalize_polish(text: str) -> str:
+    mapping = {
+        'ą': 'a', 'ć': 'c', 'ę': 'e', 'ł': 'l', 'ń': 'n', 
+        'ó': 'o', 'ś': 's', 'ź': 'z', 'ż': 'z',
+        'Ą': 'A', 'Ć': 'C', 'Ę': 'E', 'Ł': 'L', 'Ń': 'N', 
+        'Ó': 'O', 'Ś': 'S', 'Ź': 'Z', 'Ż': 'Z'
+    }
+    for k, v in mapping.items():
+        text = text.replace(k, v)
+    return text
+
+def parse_filename_to_email_local_part(name: str) -> str:
+    # Strip directory and extension
     name = os.path.basename(name)
     base = name.rsplit(".", 1)[0]
+    
+    # Try parsing: ..._Surname Name
+    # Find last space
+    last_space = base.rfind(' ')
+    if last_space != -1:
+        # Find underscore before that
+        last_underscore = base.rfind('_', 0, last_space)
+        if last_underscore != -1:
+             # Extract raw parts
+             raw_name = base[last_space+1:]
+             raw_surname = base[last_underscore+1:last_space]
+             
+             # Normalize and lower
+             safe_name = normalize_polish(raw_name).lower()
+             safe_surname = normalize_polish(raw_surname).lower()
+             
+             local_part = f"{safe_name}.{safe_surname}"
+             # Validate characters just in case
+             if re.fullmatch(r"[a-z0-9._+-]+", local_part):
+                 return local_part
+
+    # Fallback to old behavior
     if not re.fullmatch(r"[A-Za-z0-9._+-]{1,64}", base):
-        raise ValueError("Nieprawidłowa nazwa pliku jako lokalna część e-maila")
+        # Depending on strictness, we might want to try to sanitize 'base' too?
+        # But 'sanitize_base' previously raised ValueError. 
+        # Let's clean 'base' from Polish chars as a best effort before validation
+        base = normalize_polish(base)
+        
+    if not re.fullmatch(r"[A-Za-z0-9._+-]{1,64}", base):
+        raise ValueError(f"Nieprawidłowa nazwa pliku jako lokalna część e-maila: {base}")
     return base
 
 def sha256_file(path: str) -> str:
@@ -284,8 +323,9 @@ async def create_campaign(
             to_email = custom_email
         else:
             try:
-                base = sanitize_base(f.filename)
-                to_email = f"{base}@{DOMAIN}"
+                # Use new parsing logic
+                local_part = parse_filename_to_email_local_part(f.filename)
+                to_email = f"{local_part}@{DOMAIN}"
             except ValueError as e:
                 with engine.begin() as conn:
                     conn.execute(text("""
