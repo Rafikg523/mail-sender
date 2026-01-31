@@ -1,4 +1,4 @@
-const API_URL = `${window.location.protocol}//${window.location.hostname}:8080/api`;
+const API_URL = '/api';
 
 // State
 let quill;
