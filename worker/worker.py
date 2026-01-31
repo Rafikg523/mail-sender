@@ -53,7 +53,7 @@ def send_email_job(job_id: int):
     msg["Subject"] = job["subject"]
     msg["From"] = SMTP_FROM
     msg["To"] = job["to_email"]
-    msg.set_content(job["body"])
+    msg.set_content(job["body"], subtype="html")
 
     ctype, encoding = mimetypes.guess_type(job["file_path"])
     if not ctype:
