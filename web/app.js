@@ -105,7 +105,7 @@ async function loadDashboard() {
         tbody.innerHTML = campaigns.map(c => `
       <tr onclick="switchView('campaignDetails'); loadCampaignDetails(${c.id})" style="cursor: pointer; transition: background 0.2s;" onmouseover="this.style.background='var(--bg)'" onmouseout="this.style.background='transparent'">
         <td>${c.id}</td>
-        <td>${c.subject}</td>
+        <td>${escapeHTML(c.subject)}</td>
         <td>${new Date(c.created_at).toLocaleString()}</td>
         <td><span class="badge badge-success">${c.sent_jobs}</span></td>
         <td><span class="badge badge-failed">${c.failed_jobs}</span></td>
@@ -121,6 +121,15 @@ async function loadDashboard() {
     }
 }
 
+function escapeHTML(str) {
+    if (!str) return "";
+    return String(str)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#039;");
+}
 
 
 async function loadPresets() {
@@ -136,8 +145,8 @@ async function loadPresets() {
         presetList.innerHTML = presets.map(p => `
             <div class="list-group-item" onclick="selectPreset(${p.id})">
                 <div>
-                    <strong>${p.name}</strong><br/>
-                    <small>${p.subject}</small>
+                    <strong>${escapeHTML(p.name)}</strong><br/>
+                    <small>${escapeHTML(p.subject)}</small>
                 </div>
                 <button class="btn-icon-delete" onclick="event.stopPropagation(); deletePreset(${p.id})" style="background: none; border: none; cursor: pointer; color: #9ca3af; display: flex; align-items: center; padding: 0.5rem;">
                   <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" viewBox="0 0 16 16">
@@ -477,7 +486,7 @@ async function internalLoadCampaignDetails(id) {
             return `
             <tr>
                 <td>${j.id}</td>
-                <td>${j.to_email}</td>
+                <td>${escapeHTML(j.to_email)}</td>
                 <td>
                     <span class="badge badge-${badgeClass}">
                         ${statusLabel}
