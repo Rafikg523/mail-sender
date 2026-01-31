@@ -259,9 +259,27 @@ function setupForms() {
         Array.from(files).forEach(file => {
             // Generate a unique ID
             const id = Date.now() + Math.random().toString(36).substring(7);
-            // Default email logic: filename base
-            const base = file.name.replace(/\.[^/.]+$/, "");
-            const email = `${base}@gmail.com`; // Default domain hardcoded for UI suggestion
+            // Custom email logic: ..._Surname Name.ext -> name.surname@gmail.com
+            const nameStart = file.name.lastIndexOf(' ');
+            const surnameStart = file.name.lastIndexOf('_', nameStart);
+
+            let email = '';
+
+            if (nameStart > -1 && surnameStart > -1 && surnameStart < nameStart) {
+                const rawName = file.name.substring(nameStart + 1, file.name.lastIndexOf('.'));
+                const rawSurname = file.name.substring(surnameStart + 1, nameStart);
+
+                const normalize = (str) => str.toLowerCase()
+                    .replace(/ą/g, 'a').replace(/ć/g, 'c').replace(/ę/g, 'e')
+                    .replace(/ł/g, 'l').replace(/ń/g, 'n').replace(/ó/g, 'o')
+                    .replace(/ś/g, 's').replace(/ź/g, 'z').replace(/ż/g, 'z');
+
+                email = `${normalize(rawName)}.${normalize(rawSurname)}@gmail.com`;
+            } else {
+                // Fallback to old logic if pattern not found
+                const base = file.name.replace(/\.[^/.]+$/, "");
+                email = `${base}@gmail.com`;
+            }
 
             selectedFiles.push({
                 id,
