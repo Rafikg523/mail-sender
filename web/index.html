@@ -14,6 +14,9 @@
 
   <!-- Quill CSS -->
   <link href="https://cdn.quilljs.com/1.3.6/quill.snow.css" rel="stylesheet">
+  <!-- Flatpickr CSS -->
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/flatpickr/dist/flatpickr.min.css">
+  <link rel="stylesheet" type="text/css" href="https://npmcdn.com/flatpickr/dist/themes/material_blue.css">
 
   <link rel="stylesheet" href="style.css">
 </head>
@@ -36,7 +39,9 @@
         <a class="nav-item active" data-target="dashboard">
           Historia wiadomości
         </a>
-
+        <a class="nav-item" data-target="scheduled">
+          Zaplanowane wiadomości
+        </a>
       </nav>
 
       <div id="saved-time-container"
@@ -117,6 +122,8 @@
             </div>
 
             <div style="text-align: right; margin-top: 2rem;">
+              <button type="button" id="btn-open-schedule" class="btn btn-outline"
+                style="margin-right: 1rem; padding: 0.75rem 2rem; font-size: 1rem;">Zaplanuj wiadomość</button>
               <button type="submit" class="btn warning" style="padding: 0.75rem 2rem; font-size: 1rem;">Wyślij
                 wiadomości</button>
             </div>
@@ -131,7 +138,10 @@
       <!-- Campaign Details View -->
       <div id="view-campaign-details" class="hidden">
         <div class="flex" style="justify-content: space-between; align-items: center; margin-bottom: 1rem;">
-          <h1>Status Zadania <span id="campaign-detail-id" style="color: var(--primary);">#</span></h1>
+          <div class="flex" style="gap:1rem; align-items:center;">
+            <button class="btn btn-outline" onclick="switchView('dashboard')">← Wróć</button>
+            <h1>Status Zadania <span id="campaign-detail-id" style="color: var(--primary);">#</span></h1>
+          </div>
           <button id="btn-refresh-campaign" class="btn btn-outline">Odśwież</button>
         </div>
 
@@ -159,6 +169,83 @@
               <tbody>
                 <!-- Jobs injected by JS -->
               </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- Scheduled Messages View -->
+      <div id="view-scheduled" class="hidden">
+        <h1>Zaplanowane wiadomości</h1>
+        <div class="card">
+          <div class="table-container">
+            <table class="table" id="scheduled-table">
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Temat</th>
+                  <th>Zaplanowano na</th>
+                  <th>Odbiorcy</th>
+                  <th>Status</th>
+                </tr>
+              </thead>
+              <tbody>
+                <!-- Injected by JS -->
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- Scheduled Details View (Editable) -->
+      <div id="view-scheduled-details" class="hidden">
+        <div class="flex" style="justify-content: space-between; align-items: center; margin-bottom: 1rem;">
+          <div class="flex" style="gap:1rem; align-items:center;">
+            <button class="btn btn-outline" onclick="switchView('scheduled')">← Wróć</button>
+            <h2>Edycja wysyłki <span id="scheduled-detail-id"></span></h2>
+          </div>
+          <div class="flex" style="gap:0.5rem">
+            <button class="btn btn-outline" id="btn-reschedule-campaign"
+              style="color:var(--primary); border-color:var(--primary)">Zmień czas</button>
+            <button class="btn btn-outline" id="btn-cancel-campaign"
+              style="color:var(--danger); border-color:var(--danger)">Anuluj wysyłkę</button>
+            <button class="btn" id="btn-save-campaign-changes">Zapisz zmiany</button>
+          </div>
+        </div>
+
+        <div class="card" style="margin-bottom: 1rem;">
+          <div class="form-group">
+            <label>Temat</label>
+            <input type="text" id="edit-subject" class="form-control">
+          </div>
+          <div class="form-group" style="margin-top:1rem">
+            <label>DW (CC)</label>
+            <input type="text" id="edit-cc" class="form-control">
+          </div>
+          <div class="form-group" style="margin-top:1rem">
+            <label>Treść</label>
+            <div id="editor-edit" style="height: 200px; background: var(--bg);"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>Odbiorcy i Pliki</h3>
+          <div class="flex" style="justify-content:flex-end; margin-bottom:0.5rem">
+            <label class="btn btn-outline btn-sm" style="cursor:pointer;">
+              + Dodaj pliki
+              <input type="file" id="add-files-input" multiple style="display:none">
+            </label>
+          </div>
+          <div style="overflow-x: auto;">
+            <table class="table" id="scheduled-jobs-table">
+              <thead>
+                <tr>
+                  <th>Email</th>
+                  <th>Plik</th>
+                  <th>Akcje</th>
+                </tr>
+              </thead>
+              <tbody></tbody>
             </table>
           </div>
         </div>
@@ -197,9 +284,73 @@
     </div>
   </div>
 
+  <!-- Schedule Modal -->
+  <div id="schedule-modal" class="modal hidden">
+    <div class="modal-content schedule-modal-content">
+      <div class="flex" style="justify-content: space-between; margin-bottom: 1.5rem; align-items: center;">
+        <h2 style="margin:0; font-size: 1.5rem;">Zaplanuj wysyłkę</h2>
+        <span class="close-schedule-modal"
+          style="cursor:pointer; font-size:1.5rem; color: var(--text-muted);">&times;</span>
+      </div>
+
+      <div class="schedule-container">
+        <!-- Left: Date -->
+        <div class="schedule-section">
+          <label class="schedule-label">Wybierz datę</label>
+          <div id="schedule-calendar-container"></div>
+        </div>
+
+        <!-- Right: Time & Info -->
+        <div class="schedule-section time-section">
+          <label class="schedule-label">Wybierz godzinę</label>
+          <div class="time-picker-wrapper">
+            <input type="text" id="schedule-time-input" placeholder="00:00">
+            <div class="time-icon">
+              <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" fill="none" viewBox="0 0 24 24"
+                stroke="currentColor">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                  d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
+              </svg>
+            </div>
+          </div>
+
+          <div id="schedule-error-msg" class="schedule-error hidden">
+            <!-- Error text -->
+          </div>
+
+          <p class="text-muted small-text" style="margin-top: auto;">
+            Wiadomość zostanie wysłana automatycznie w wybranym terminie.
+          </p>
+        </div>
+      </div>
+
+      <div class="modal-actions" style="margin-top: 2rem; display: flex; justify-content: flex-end; gap: 1rem;">
+        <button class="btn btn-outline close-schedule-modal-btn">Anuluj</button>
+        <button id="btn-confirm-schedule" class="btn warning">
+          Zaplanuj wysyłkę
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Generic Confirmation Modal -->
+  <div id="confirmation-modal" class="modal hidden">
+    <div class="modal-content" style="max-width: 400px; text-align: center;">
+      <h2 id="confirmation-title" style="margin-bottom: 1rem;">Potwierdzenie</h2>
+      <p id="confirmation-message" style="margin-bottom: 2rem; color: var(--text-muted);">Czy na pewno?</p>
+      <div class="flex" style="justify-content: center; gap: 1rem;">
+        <button id="btn-confirm-cancel" class="btn btn-outline">Anuluj</button>
+        <button id="btn-confirm-ok" class="btn warning">Zatwierdź</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Quill JS -->
   <script src="https://cdn.quilljs.com/1.3.6/quill.js"></script>
-  <script src="app.js?v=2"></script>
+  <!-- Flatpickr JS -->
+  <script src="https://cdn.jsdelivr.net/npm/flatpickr"></script>
+  <script src="https://npmcdn.com/flatpickr/dist/l10n/pl.js"></script>
+  <script src="app.js?v=3"></script>
 </body>
 
 </html>

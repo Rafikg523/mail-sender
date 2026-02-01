@@ -1,7 +1,10 @@
 import os
 import re
 import hashlib
-from datetime import datetime
+import threading
+import time
+import logging
+from datetime import datetime, timedelta, timezone
 from typing import Optional, List
 
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException
@@ -120,7 +123,186 @@ def on_startup():
             conn.execute(text("ALTER TABLE campaign ADD COLUMN IF NOT EXISTS cc_emails TEXT"))
     except Exception as e:
         print(f"Migration warning: {e}")
+    
+    check_schema()
     cleanup_old_data()
+    # Start scheduler thread
+    start_scheduler()
+
+def check_schema():
+    """Ensure additional columns exist for existing tables"""
+    print("Checking schema for scheduled messages...")
+    try:
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE campaign ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'sending'"))
+            conn.execute(text("ALTER TABLE campaign ADD COLUMN IF NOT EXISTS scheduled_for TIMESTAMP"))
+    except Exception as e:
+        print(f"Schema update error (ignored if matches): {e}")
+
+def start_scheduler():
+    t = threading.Thread(target=schedule_loop, daemon=True)
+    t.start()
+
+def parse_to_naive_utc(date_str: str) -> datetime:
+    """Parses ISO date string and converts to naive UTC datetime (for DB)"""
+    try:
+        dt = datetime.fromisoformat(date_str)
+        # If naive, assume it's already what user meant (or maybe local? risky).
+        # Assuming frontend sends valid ISO with TZ or UTC Z.
+        if dt.tzinfo is not None:
+             dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+        return dt
+    except ValueError:
+        raise HTTPException(400, "Invalid date format")
+
+def ensure_utc(dt: datetime) -> Optional[datetime]:
+    if dt is None: return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt
+
+@app.get("/api/dashboard")
+def list_campaigns():
+    with engine.begin() as conn:
+        campaigns = conn.execute(text("""
+            SELECT 
+                c.id, 
+                c.subject, 
+                c.created_at,
+                COUNT(j.id) as total_jobs,
+                COUNT(CASE WHEN j.status = 'sent' THEN 1 END) as sent_jobs,
+                COUNT(CASE WHEN j.status = 'failed' THEN 1 END) as failed_jobs
+            FROM campaign c
+            LEFT JOIN email_job j ON c.id = j.campaign_id
+            GROUP BY c.id
+            ORDER BY c.created_at DESC
+        """)).mappings().all()
+        
+        results = []
+        for c in campaigns:
+            d = dict(c)
+            d['created_at'] = ensure_utc(d['created_at'])
+            results.append(d)
+        return results
+
+@app.get("/api/history")
+def get_history(email: str):
+    with engine.begin() as conn:
+        jobs = conn.execute(text("""
+            SELECT 
+                j.id, 
+                j.campaign_id, 
+                c.subject, 
+                j.status, 
+                j.sent_at, 
+                j.created_at
+            FROM email_job j
+            JOIN campaign c ON j.campaign_id = c.id
+            WHERE j.to_email = :email
+            ORDER BY j.created_at DESC
+        """), {"email": email}).mappings().all()
+        
+        results = []
+        for j in jobs:
+            d = dict(j)
+            d['created_at'] = ensure_utc(d['created_at'])
+            d['sent_at'] = ensure_utc(d['sent_at'])
+            results.append(d)
+        return results
+
+# ... (skip Presets)
+
+@app.get("/api/batches/{campaign_id}")
+def get_campaign(campaign_id: int):
+    with engine.begin() as conn:
+        c = conn.execute(text("SELECT id, subject, body, cc_emails, created_at, scheduled_for, status FROM campaign WHERE id=:id"), {"id": campaign_id}).fetchone()
+        if not c:
+            raise HTTPException(404, "Nie znaleziono kampanii")
+        jobs = conn.execute(text("""
+          SELECT id, to_email, file_path, status, attempts, last_error, sent_at
+          FROM email_job WHERE campaign_id=:id ORDER BY id
+        """), {"id": campaign_id}).mappings().all()
+        
+        return {
+            "campaign": {
+                "id": c.id, 
+                "subject": c.subject, 
+                "body": c.body, 
+                "cc_emails": c.cc_emails, 
+                "status": c.status,
+                "created_at": ensure_utc(c.created_at),
+                "scheduled_for": ensure_utc(c.scheduled_for)
+            },
+            "jobs": list(jobs)
+        }
+
+@app.get("/api/scheduled")
+def list_scheduled():
+    with engine.begin() as conn:
+        campaigns = conn.execute(text("""
+            SELECT id, subject, created_at, scheduled_for, status
+            FROM campaign 
+            WHERE status = 'scheduled'
+            ORDER BY scheduled_for ASC
+        """)).mappings().all()
+        
+        results = []
+        for c in campaigns:
+            item = dict(c)
+            item['created_at'] = ensure_utc(item['created_at'])
+            item['scheduled_for'] = ensure_utc(item['scheduled_for'])
+            
+            jobs = conn.execute(text("SELECT COUNT(*) FROM email_job WHERE campaign_id=:id"), {"id": c.id}).scalar()
+            item['total_jobs'] = jobs
+            results.append(item)
+            
+        return results
+
+def schedule_loop():
+    print("Scheduler thread started...")
+    while True:
+        try:
+            with engine.begin() as conn:
+                # Find campaigns that are 'scheduled' and scheduled_for <= NOW()
+                # Use UTC now because scheduled_for is stored as naive UTC
+                now = datetime.now(timezone.utc).replace(tzinfo=None)
+                
+                rows = conn.execute(text("""
+                    SELECT id FROM campaign 
+                    WHERE status = 'scheduled' AND scheduled_for <= :now
+                """), {"now": now}).fetchall()
+                
+                for row in rows:
+                    campaign_id = row.id
+                    print(f"Executing scheduled campaign {campaign_id}...")
+                    
+                    conn.execute(text("UPDATE campaign SET status='sending' WHERE id=:id"), {"id": campaign_id})
+                    
+                    jobs = conn.execute(text("SELECT id FROM email_job WHERE campaign_id=:id"), {"id": campaign_id}).fetchall()
+                    for job in jobs:
+                        q.enqueue("worker.send_email_job", job.id)
+                        
+            time.sleep(60)
+        except Exception as e:
+            print(f"Scheduler error: {e}")
+            time.sleep(60)
+
+@app.put("/api/jobs/{id}")
+def update_email_job(id: int, to_email: str = Form(None)):
+    with engine.begin() as conn:
+        job = conn.execute(text("SELECT id FROM email_job WHERE id=:id"), {"id": id}).fetchone()
+        if not job:
+            raise HTTPException(404, "Job not found")
+            
+        if to_email:
+             # Update fingerprint too? Technically yes, but maybe overkill for now.
+             # Ideally fingerprint should be unique. If we change email, we might collide?
+             # Let's just update email for now.
+             conn.execute(text("UPDATE email_job SET to_email=:email WHERE id=:id"), {"email": to_email, "id": id})
+             
+    return {"ok": True}
+
+
 
 def normalize_polish(text: str) -> str:
     mapping = {
@@ -265,7 +447,7 @@ def delete_preset(preset_id: int):
 @app.get("/api/batches/{campaign_id}")
 def get_campaign(campaign_id: int):
     with engine.begin() as conn:
-        c = conn.execute(text("SELECT id, subject, body, created_at FROM campaign WHERE id=:id"), {"id": campaign_id}).fetchone()
+        c = conn.execute(text("SELECT id, subject, body, cc_emails, created_at FROM campaign WHERE id=:id"), {"id": campaign_id}).fetchone()
         if not c:
             raise HTTPException(404, "Nie znaleziono kampanii")
         jobs = conn.execute(text("""
@@ -273,7 +455,7 @@ def get_campaign(campaign_id: int):
           FROM email_job WHERE campaign_id=:id ORDER BY id
         """), {"id": campaign_id}).mappings().all()
         return {
-            "campaign": {"id": c.id, "subject": c.subject, "body": c.body, "created_at": str(c.created_at)},
+            "campaign": {"id": c.id, "subject": c.subject, "body": c.body, "cc_emails": c.cc_emails, "created_at": str(c.created_at)},
             "jobs": list(jobs)
         }
 
@@ -290,11 +472,165 @@ def download_file(job_id: int):
         filename = os.path.basename(job.file_path)
         return FileResponse(job.file_path, filename=filename)
 
+@app.get("/api/scheduled")
+def list_scheduled():
+    with engine.begin() as conn:
+        campaigns = conn.execute(text("""
+            SELECT id, subject, created_at, scheduled_for, status
+            FROM campaign 
+            WHERE status = 'scheduled'
+            ORDER BY scheduled_for ASC
+        """)).mappings().all()
+        
+        # Enriched with job counts?
+        results = []
+        for c in campaigns:
+            jobs = conn.execute(text("SELECT COUNT(*) FROM email_job WHERE campaign_id=:id"), {"id": c.id}).scalar()
+            results.append({**dict(c), "total_jobs": jobs})
+            
+        return results
+
+@app.delete("/api/campaigns/{id}")
+def delete_campaign(id: int):
+    with engine.begin() as conn:
+        # Check if exists
+        c = conn.execute(text("SELECT status FROM campaign WHERE id=:id"), {"id": id}).fetchone()
+        if not c:
+            raise HTTPException(404, "Kampania nie istnieje")
+        
+        # Soft delete
+        conn.execute(text("UPDATE campaign SET status='cancelled' WHERE id=:id"), {"id": id})
+        # Determine if we should cancer jobs too? 
+        # Yes, mark all pending jobs as cancelled
+        conn.execute(text("UPDATE email_job SET status='cancelled' WHERE campaign_id=:id AND status='pending'"), {"id": id})
+        
+    return {"ok": True}
+
+@app.put("/api/campaigns/{id}")
+def update_campaign(id: int, subject: str = Form(None), body: str = Form(None), cc_emails: str = Form(None)):
+    with engine.begin() as conn:
+        c = conn.execute(text("SELECT status FROM campaign WHERE id=:id"), {"id": id}).fetchone()
+        if not c:
+            raise HTTPException(404, "Kampania nie istnieje")
+        
+        if c.status != 'scheduled':
+             # Allow editing only if scheduled? Or sending?
+             # User mainly wants to edit scheduled.
+             pass
+
+        updates = []
+        params = {"id": id}
+        
+        if subject is not None:
+            updates.append("subject=:subject")
+            params["subject"] = subject
+            
+        if body is not None:
+            updates.append("body=:body")
+            params["body"] = body
+            
+        if cc_emails is not None:
+            updates.append("cc_emails=:cc_emails")
+            params["cc_emails"] = cc_emails
+            
+        if updates:
+            sql = f"UPDATE campaign SET {', '.join(updates)} WHERE id=:id"
+            conn.execute(text(sql), params)
+            
+    return {"ok": True}
+
+@app.put("/api/campaigns/{id}/reschedule")
+def reschedule_campaign(id: int, start_date: str = Form(...)): # expecting ISO string or similar
+    # Parse date
+    dt = parse_to_naive_utc(start_date)
+
+    with engine.begin() as conn:
+        c = conn.execute(text("SELECT status FROM campaign WHERE id=:id"), {"id": id}).fetchone()
+        if not c:
+            raise HTTPException(404, "Kampania nie istnieje")
+            
+        conn.execute(text("""
+            UPDATE campaign SET scheduled_for=:dt, status='scheduled' WHERE id=:id
+        """), {"dt": dt, "id": id})
+        
+    return {"ok": True}
+
+@app.delete("/api/jobs/{id}")
+def delete_job(id: int):
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE email_job SET status='cancelled' WHERE id=:id"), {"id": id})
+    return {"ok": True}
+
+@app.post("/api/campaigns/{id}/files")
+async def add_files_to_campaign(
+    id: int, 
+    files: List[UploadFile] = File(...),
+    file_emails: Optional[str] = Form(None)
+):
+    import json
+    
+    custom_emails = {}
+    if file_emails:
+        try:
+            custom_emails = json.loads(file_emails)
+        except json.JSONDecodeError:
+            pass
+
+    # Verify campaign exists
+    with engine.begin() as conn:
+         c = conn.execute(text("SELECT id, subject, body FROM campaign WHERE id=:id"), {"id": id}).fetchone()
+         if not c:
+             raise HTTPException(404, "Kampania nie istnieje")
+         campaign = c
+
+    campaign_dir = os.path.join(UPLOAD_DIR, str(id))
+    os.makedirs(campaign_dir, exist_ok=True)
+    
+    added = 0
+    # Process files similar to create_campaign
+    for f in files:
+         try:
+            # Check if we have a custom email for this file
+            custom_email = custom_emails.get(f.filename)
+
+            if custom_email:
+                to_email = custom_email
+            else:
+                local_part = parse_filename_to_email_local_part(f.filename)
+                to_email = f"{local_part}@{DOMAIN}"
+            
+            save_path = os.path.join(campaign_dir, f.filename)
+            content = await f.read()
+            with open(save_path, "wb") as out:
+                out.write(content)
+                
+            file_sha = sha256_file(save_path)
+            fp = fingerprint(to_email, campaign.subject, campaign.body, file_sha)
+            
+            with engine.begin() as conn:
+                conn.execute(text("""
+                  INSERT INTO email_job(campaign_id, to_email, file_path, file_sha256, fingerprint)
+                  VALUES(:cid, :to, :path, :sha, :fp)
+                """), {
+                    "cid": id,
+                    "to": to_email,
+                    "path": save_path,
+                    "sha": file_sha,
+                    "fp": fp
+                })
+            added += 1
+         except Exception as e:
+             logging.error(f"Failed to add file {f.filename}: {e}")
+             pass
+             
+    return {"added": added}
+
 @app.post("/api/batches")
 async def create_campaign(
     subject: str = Form(...),
     body: str = Form(...),
     cc_emails: Optional[str] = Form(None),
+    scheduled_for: Optional[str] = Form(None),
     files: List[UploadFile] = File(...),
     file_emails: Optional[str] = Form(None)  # JSON string: {"filename": "email"}
 ):
@@ -309,15 +645,19 @@ async def create_campaign(
 
     if not files:
         raise HTTPException(400, "Brak plików")
-    # Removed strict .xlsx check to allow other file types (PDF, DOCX, etc.)
-    # for f in files:
-    #     if not f.filename.lower().endswith(".xlsx"):
-    #         raise HTTPException(400, f"Dozwolone tylko .xlsx: {f.filename}")
+
+    # Determine status and scheduling
+    status = "sending"
+    scheduled_dt = None
+    
+    if scheduled_for:
+        scheduled_dt = parse_to_naive_utc(scheduled_for)
+        status = "scheduled"
 
     with engine.begin() as conn:
         campaign_id = conn.execute(
-            text("INSERT INTO campaign(subject, body, cc_emails) VALUES(:s, :b, :cc) RETURNING id"),
-            {"s": subject, "b": body, "cc": cc_emails}
+            text("INSERT INTO campaign(subject, body, cc_emails, status, scheduled_for) VALUES(:s, :b, :cc, :st, :dt) RETURNING id"),
+            {"s": subject, "b": body, "cc": cc_emails, "st": status, "dt": scheduled_dt}
         ).scalar_one()
 
     campaign_dir = os.path.join(UPLOAD_DIR, str(campaign_id))
@@ -382,11 +722,14 @@ async def create_campaign(
             skipped += 1
             continue
 
-    for jid in job_ids:
-        q.enqueue("worker.send_email_job", jid)
+    # Only enqueue if status is sending (not scheduled)
+    if status == 'sending':
+        for jid in job_ids:
+            q.enqueue("worker.send_email_job", jid)
 
     return JSONResponse({
         "campaign_id": campaign_id,
         "created_jobs": created,
-        "skipped_jobs": skipped
+        "skipped_jobs": skipped,
+        "status": status
     })
