@@ -242,6 +242,7 @@ window.selectPreset = (id) => {
     const p = window.currentPresets.find(x => x.id === id);
     if (p) {
         document.querySelector('input[name="subject"]').value = p.subject;
+        document.querySelector('input[name="cc_emails"]').value = p.cc_emails || '';
         quill.root.innerHTML = p.body;
         modal.classList.add("hidden");
     }
@@ -272,13 +273,14 @@ if (btnConfirmSave) {
         }
 
         const subject = document.querySelector('input[name="subject"]').value;
+        const ccEmails = document.querySelector('input[name="cc_emails"]').value;
         const body = quill.root.innerHTML;
 
         try {
             const res = await fetch(`${API_URL}/presets`, {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ name, subject, body })
+                body: JSON.stringify({ name, subject, body, cc_emails: ccEmails })
             });
 
             if (!res.ok) throw new Error("Server error");
@@ -342,66 +344,50 @@ function setupForms() {
         fileInput.value = "";
     });
 
-    function handleFiles(files) {
+    async function handleFiles(files) {
+        const newFiles = [];
+        const filenames = [];
+
         Array.from(files).forEach(file => {
             const id = Date.now() + Math.random().toString(36).substring(7);
-
-            // Format: nazwa_nazwisko imie.xlsx
-            // - ostatnia _ oddziela nazwę od nazwiska
-            // - spacja oddziela nazwisko od imienia
-            const baseName = file.name.replace(/\.[^/.]+$/, ""); // usuń rozszerzenie
-            const lastSpace = baseName.lastIndexOf(' ');
-            const lastUnderscore = baseName.lastIndexOf('_');
-
-            let email = '';
-
-            if (lastUnderscore > -1) {
-                // Mamy podłogę - spróbuj wyodrębnić nazwisko i imię
-                let rawSurname = '';
-                let rawName = '';
-
-                if (lastSpace > lastUnderscore) {
-                    // Format: xxx_nazwisko imie - spacja jest za podłogą
-                    rawSurname = baseName.substring(lastUnderscore + 1, lastSpace).trim();
-                    rawName = baseName.substring(lastSpace + 1).trim();
-                } else {
-                    // Format: xxx_nazwisko (bez imienia)
-                    rawSurname = baseName.substring(lastUnderscore + 1).trim();
-                    rawName = '';
-                }
-
-                const normalize = (str) => str.toLowerCase()
-                    .replace(/ą/g, 'a').replace(/ć/g, 'c').replace(/ę/g, 'e')
-                    .replace(/ł/g, 'l').replace(/ń/g, 'n').replace(/ó/g, 'o')
-                    .replace(/ś/g, 's').replace(/ź/g, 'z').replace(/ż/g, 'z');
-
-                const normalizedName = normalize(rawName);
-                const normalizedSurname = normalize(rawSurname);
-
-                // Build email only from non-empty parts, without adding unnecessary dots
-                if (normalizedName && normalizedSurname) {
-                    email = `${normalizedName}.${normalizedSurname}@${configuredDomain}`;
-                } else if (normalizedName) {
-                    email = `${normalizedName}@${configuredDomain}`;
-                } else if (normalizedSurname) {
-                    email = `${normalizedSurname}@${configuredDomain}`;
-                } else {
-                    email = `${baseName}@${configuredDomain}`;
-                }
-            } else {
-                email = `${baseName}@${configuredDomain}`;
-            }
-
-            selectedFiles.push({
+            newFiles.push({
                 id,
                 file,
-                email,
+                email: '', // Will be filled by API
                 status: 'pending',
                 progress: 0
             });
+            filenames.push(file.name);
         });
+
+        // Add files immediately with empty emails
+        selectedFiles.push(...newFiles);
         renderFileList();
+
+        // Fetch emails from backend
+        try {
+            const res = await fetch(`${API_URL}/parse-emails`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(filenames)
+            });
+
+            if (res.ok) {
+                const emailMap = await res.json();
+                // Update emails for newly added files
+                newFiles.forEach(f => {
+                    const suggestedEmail = emailMap[f.file.name];
+                    if (suggestedEmail) {
+                        f.email = suggestedEmail;
+                    }
+                });
+                renderFileList();
+            }
+        } catch (err) {
+            console.error('Failed to fetch emails from backend:', err);
+        }
     }
+
 
     window.removeFile = (id) => {
         selectedFiles = selectedFiles.filter(f => f.id !== id);
@@ -875,9 +861,9 @@ async function loadScheduled() {
             <tr onclick="switchView('scheduledDetails'); loadScheduledDetails(${c.id})" style="cursor: pointer; transition: background 0.2s;" onmouseover="this.style.background='var(--bg)'" onmouseout="this.style.background='transparent'">
                 <td>${c.id}</td>
                 <td>${escapeHTML(c.subject)}</td>
-                <td>
+                <td style="min-width: 180px;">
                     ${new Date(c.scheduled_for).toLocaleString([], { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })}
-                    <div class="countdown" data-target="${c.scheduled_for}" style="font-size:0.85em; color:var(--primary); font-weight:bold;">...</div>
+                    <div class="countdown" data-target="${c.scheduled_for}" style="font-size:0.85em; color:var(--primary); font-weight:bold; min-width: 140px;">...</div>
                 </td>
                 <td>${c.total_jobs}</td>
                 <td>
@@ -991,13 +977,13 @@ async function loadScheduledDetails(id) {
         // Display Scheduled Time
         let timeDisplay = document.getElementById("scheduled-time-display");
         if (!timeDisplay) {
-            const h2 = document.querySelector("#view-scheduled-details h2");
+            const h1 = document.querySelector("#view-scheduled-details h1");
             timeDisplay = document.createElement("span");
             timeDisplay.id = "scheduled-time-display";
             timeDisplay.style.fontSize = "0.6em";
             timeDisplay.style.marginLeft = "1rem";
             timeDisplay.style.color = "var(--primary)";
-            h2.appendChild(timeDisplay);
+            if (h1) h1.appendChild(timeDisplay);
         }
 
         const dt = new Date(c.scheduled_for);
@@ -1118,7 +1104,13 @@ function updateCountdowns() {
             const h = Math.floor((diff % (1000 * 60 * 60 * 24)) / (1000 * 60 * 60));
             const m = Math.floor((diff % (1000 * 60 * 60)) / (1000 * 60));
             const s = Math.floor((diff % (1000 * 60)) / 1000);
-            el.innerText = `Pozostało: ${d}d ${h}h ${m}m ${s}s`;
+            // Build time string only with non-zero units
+            const parts = [];
+            if (d > 0) parts.push(`${d}d`);
+            if (h > 0) parts.push(`${h}h`);
+            if (m > 0) parts.push(`${m}m`);
+            if (s > 0 || parts.length === 0) parts.push(`${s}s`);
+            el.innerText = `Pozostało: ${parts.join(' ')}`;
         }
     });
 }

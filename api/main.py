@@ -122,6 +122,7 @@ def on_startup():
     try:
         with engine.begin() as conn:
             conn.execute(text("ALTER TABLE campaign ADD COLUMN IF NOT EXISTS cc_emails TEXT"))
+            conn.execute(text("ALTER TABLE presets ADD COLUMN IF NOT EXISTS cc_emails TEXT"))
     except Exception as e:
         print(f"Migration warning: {e}")
     
@@ -389,6 +390,18 @@ def fingerprint(to_email: str, subject: str, body: str, file_sha: str) -> str:
 def get_config():
     return {"domain": DOMAIN}
 
+@app.post("/api/parse-emails")
+def parse_emails(filenames: List[str]):
+    """Parse filenames and return suggested emails"""
+    result = {}
+    for name in filenames:
+        try:
+            local_part = parse_filename_to_email_local_part(name)
+            result[name] = f"{local_part}@{DOMAIN}"
+        except ValueError:
+            result[name] = ""
+    return result
+
 @app.get("/health")
 def health():
     return {"ok": True}
@@ -405,19 +418,20 @@ class PresetCreate(BaseModel):
     name: str
     subject: str
     body: str
+    cc_emails: str = ""
 
 @app.get("/api/presets")
 def list_presets():
     with engine.begin() as conn:
-        presets = conn.execute(text("SELECT id, name, subject, body, created_at FROM presets ORDER BY name")).mappings().all()
+        presets = conn.execute(text("SELECT id, name, subject, body, cc_emails, created_at FROM presets ORDER BY name")).mappings().all()
         return [dict(p) for p in presets]
 
 @app.post("/api/presets")
 def create_preset(p: PresetCreate):
     with engine.begin() as conn:
         conn.execute(
-            text("INSERT INTO presets (name, subject, body) VALUES (:name, :subject, :body)"),
-            {"name": p.name, "subject": p.subject, "body": p.body}
+            text("INSERT INTO presets (name, subject, body, cc_emails) VALUES (:name, :subject, :body, :cc_emails)"),
+            {"name": p.name, "subject": p.subject, "body": p.body, "cc_emails": p.cc_emails}
         )
     return {"ok": True}
 
