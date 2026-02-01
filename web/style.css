@@ -680,7 +680,7 @@ tr:last-child td {
 .schedule-container {
     display: flex;
     gap: 2rem;
-    align-items: flex-start;
+    align-items: stretch;
 }
 
 .schedule-section {
@@ -692,7 +692,6 @@ tr:last-child td {
 .schedule-section.time-section {
     display: flex;
     flex-direction: column;
-    gap: 1.5rem;
 }
 
 .schedule-label {
@@ -730,6 +729,7 @@ tr:last-child td {
 }
 
 .schedule-info {
+    margin-top: auto;
     background: var(--primary-soft);
     color: var(--primary);
     padding: 1rem;

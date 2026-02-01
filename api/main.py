@@ -29,8 +29,8 @@ app = FastAPI()
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=["*"],  # TODO: W produkcji zmień na konkretne domeny
+    allow_credentials=False,  # Musi być False gdy allow_origins="*"
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -70,7 +70,8 @@ def cleanup_old_data():
                      print(f"Deleted directory: {campaign_dir}")
             
             # Delete from DB (jobs will cascade)
-            conn.execute(text("DELETE FROM campaign WHERE id IN :ids"), {"ids": tuple(campaign_ids)})
+            # Użyj ANY() dla PostgreSQL zamiast IN z tuplem
+            conn.execute(text("DELETE FROM campaign WHERE id = ANY(:ids)"), {"ids": campaign_ids})
             print("Database cleanup complete.")
 
     except Exception as e:
@@ -377,41 +378,11 @@ def get_config():
 def health():
     return {"ok": True}
 
-@app.get("/api/dashboard")
-def list_campaigns():
-    with engine.begin() as conn:
-        campaigns = conn.execute(text("""
-            SELECT 
-                c.id, 
-                c.subject, 
-                c.created_at,
-                COUNT(j.id) as total_jobs,
-                COUNT(CASE WHEN j.status = 'sent' THEN 1 END) as sent_jobs,
-                COUNT(CASE WHEN j.status = 'failed' THEN 1 END) as failed_jobs
-            FROM campaign c
-            LEFT JOIN email_job j ON c.id = j.campaign_id
-            GROUP BY c.id
-            ORDER BY c.created_at DESC
-        """)).mappings().all()
-        return [dict(c) for c in campaigns]
+# UWAGA: Zduplikowany endpoint /api/dashboard został usunięty
+# Poprawna wersja z ensure_utc() znajduje się powyżej (linia ~164)
 
-@app.get("/api/history")
-def get_history(email: str):
-    with engine.begin() as conn:
-        jobs = conn.execute(text("""
-            SELECT 
-                j.id, 
-                j.campaign_id, 
-                c.subject, 
-                j.status, 
-                j.sent_at, 
-                j.created_at
-            FROM email_job j
-            JOIN campaign c ON j.campaign_id = c.id
-            WHERE j.to_email = :email
-            ORDER BY j.created_at DESC
-        """), {"email": email}).mappings().all()
-        return [dict(j) for j in jobs]
+# UWAGA: Zduplikowany endpoint /api/history został usunięty
+# Poprawna wersja z ensure_utc() znajduje się powyżej (linia ~188)
 
 from pydantic import BaseModel
 
@@ -444,20 +415,8 @@ def delete_preset(preset_id: int):
         )
     return {"ok": True}
 
-@app.get("/api/batches/{campaign_id}")
-def get_campaign(campaign_id: int):
-    with engine.begin() as conn:
-        c = conn.execute(text("SELECT id, subject, body, cc_emails, created_at FROM campaign WHERE id=:id"), {"id": campaign_id}).fetchone()
-        if not c:
-            raise HTTPException(404, "Nie znaleziono kampanii")
-        jobs = conn.execute(text("""
-          SELECT id, to_email, file_path, status, attempts, last_error, sent_at
-          FROM email_job WHERE campaign_id=:id ORDER BY id
-        """), {"id": campaign_id}).mappings().all()
-        return {
-            "campaign": {"id": c.id, "subject": c.subject, "body": c.body, "cc_emails": c.cc_emails, "created_at": str(c.created_at)},
-            "jobs": list(jobs)
-        }
+# UWAGA: Zduplikowany endpoint /api/batches/{campaign_id} został usunięty
+# Poprawna wersja z ensure_utc(), scheduled_for i status znajduje się powyżej (linia ~215)
 
 @app.get("/api/download/{job_id}")
 def download_file(job_id: int):
@@ -472,23 +431,8 @@ def download_file(job_id: int):
         filename = os.path.basename(job.file_path)
         return FileResponse(job.file_path, filename=filename)
 
-@app.get("/api/scheduled")
-def list_scheduled():
-    with engine.begin() as conn:
-        campaigns = conn.execute(text("""
-            SELECT id, subject, created_at, scheduled_for, status
-            FROM campaign 
-            WHERE status = 'scheduled'
-            ORDER BY scheduled_for ASC
-        """)).mappings().all()
-        
-        # Enriched with job counts?
-        results = []
-        for c in campaigns:
-            jobs = conn.execute(text("SELECT COUNT(*) FROM email_job WHERE campaign_id=:id"), {"id": c.id}).scalar()
-            results.append({**dict(c), "total_jobs": jobs})
-            
-        return results
+# UWAGA: Zduplikowany endpoint /api/scheduled został usunięty
+# Poprawna wersja z ensure_utc() znajduje się powyżej (linia ~239)
 
 @app.delete("/api/campaigns/{id}")
 def delete_campaign(id: int):
