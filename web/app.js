@@ -225,17 +225,18 @@ async function fetchConfig() {
     }
 }
 
-window.deletePreset = async (id) => {
-    if (!confirm("Czy na pewno chcesz usunąć ten szablon?")) return;
-
-    try {
-        const res = await fetch(`${API_URL}/presets/${id}`, { method: "DELETE" });
-        if (!res.ok) throw new Error("Delete failed");
-        loadPresets();
-    } catch (err) {
-        console.error(err);
-        showToast("Nie udało się usunąć szablonu.", "error");
-    }
+window.deletePreset = (id) => {
+    window.showConfirmation("Usuwanie szablonu", "Czy na pewno chcesz usunąć ten szablon?", async () => {
+        try {
+            const res = await fetch(`${API_URL}/presets/${id}`, { method: "DELETE" });
+            if (!res.ok) throw new Error("Delete failed");
+            loadPresets();
+            showToast("Szablon został usunięty.", "success");
+        } catch (err) {
+            console.error(err);
+            showToast("Nie udało się usunąć szablonu.", "error");
+        }
+    });
 };
 
 window.selectPreset = (id) => {
