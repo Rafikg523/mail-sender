@@ -1,28 +1,31 @@
 :root {
-    --primary: #5b81ff;
-    --primary-hover: #4774f0;
+    --primary: #196DFF;
+    --primary-hover: #004CBC;
 
-    --bg: #F7F9FC;
+    --bg: #F6F8FF;
     --surface: #FFFFFF;
 
-    --text: #1F2937;
-    --text-muted: #6B7280;
+    --text: #00133B;
+    --text-muted: #002E79;
 
-    --border: #E5E9F2;
+    --border: #E3E7F5;
 
-    --info: #3B82F6;
+    --info: #196DFF;
     --success: #22C55E;
     --warning: #F59E0B;
     --danger: #EF4444;
 
-    --primary-soft: #EEF1FF;
+    --primary-soft: #E9EDFF;
     --success-soft: #ECFDF5;
     --warning-soft: #FFFBEB;
     --danger-soft: #FEF2F2;
-    --shadow-sm: 0 1px 2px 0 rgb(0 0 0 / 0.05);
-    --shadow: 0 4px 6px -1px rgb(0 0 0 / 0.1), 0 2px 4px -2px rgb(0 0 0 / 0.1);
+
+    --shadow-sm: 0 1px 2px 0 rgb(0 19 59 / 0.04);
+    --shadow: 0 6px 12px -2px rgb(0 19 59 / 0.12);
+
     --radius: 0.5rem;
 }
+
 
 * {
     box-sizing: border-box;
@@ -429,11 +432,13 @@ tr:last-child td {
 .upload-status {
     display: none;
 }
+
 /* Schedule Modal Redesign */
 .schedule-modal-content {
     max-width: 800px;
     padding: 2.5rem;
-    border-radius: 1rem; /* Premium rounded */
+    border-radius: 1rem;
+    /* Premium rounded */
 }
 
 .schedule-container {
@@ -517,14 +522,17 @@ tr:last-child td {
     box-shadow: none !important;
     border: 1px solid var(--border) !important;
     border-radius: 12px !important;
-    width: 320px !important; /* Fixed width */
+    width: 320px !important;
+    /* Fixed width */
     background: var(--surface) !important;
     padding: 0.5rem !important;
-    margin: 0 !important; /* embedded */
+    margin: 0 !important;
+    /* embedded */
 }
 
 .flatpickr-calendar.inline {
-    width: 100% !important; /* fill container */
+    width: 100% !important;
+    /* fill container */
     max-width: 100%;
 }
 
@@ -555,7 +563,8 @@ tr:last-child td {
 }
 
 .flatpickr-day {
-    border-radius: 8px !important; /* Soft square */
+    border-radius: 8px !important;
+    /* Soft square */
     margin: 2px !important;
     height: 36px !important;
     line-height: 36px !important;
@@ -585,12 +594,18 @@ tr:last-child td {
 }
 
 .flatpickr-day.disabled {
-    color: #d1d5db !important; /* lighter gray */
+    color: #d1d5db !important;
+    /* lighter gray */
 }
 
 /* Remove arrow logic on days */
-.flatpickr-current-month .numInputWrapper span.arrowUp:after { border-bottom-color: var(--text); }
-.flatpickr-current-month .numInputWrapper span.arrowDown:after { border-top-color: var(--text); }
+.flatpickr-current-month .numInputWrapper span.arrowUp:after {
+    border-bottom-color: var(--text);
+}
+
+.flatpickr-current-month .numInputWrapper span.arrowDown:after {
+    border-top-color: var(--text);
+}
 
 /* Responsive adjustments */
 @media (max-width: 650px) {
@@ -598,6 +613,7 @@ tr:last-child td {
         flex-direction: column;
         gap: 1.5rem;
     }
+
     .schedule-modal-content {
         padding: 1.5rem;
     }
@@ -653,6 +669,7 @@ tr:last-child td {
         opacity: 0;
         transform: translateX(20px) translateY(10px);
     }
+
     to {
         opacity: 1;
         transform: translateX(0) translateY(0);
