@@ -1,18 +1,40 @@
 const API_URL = '/api';
 
+// Toast Logic
+function showToast(message, type = 'info') {
+    let container = document.querySelector('.toast-container');
+    if (!container) {
+        container = document.createElement('div');
+        container.className = 'toast-container';
+        document.body.appendChild(container);
+    }
+
+    const toast = document.createElement('div');
+    toast.className = `toast ${type}`;
+    toast.innerText = message;
+    container.appendChild(toast);
+
+    setTimeout(() => {
+        toast.classList.add('fade-out');
+        toast.addEventListener('animationend', () => toast.remove());
+    }, 3000);
+}
+
 // State
 let quill;
 let currentView = "newCampaign";
 let modal, presetList;
 let updateCampaignInterval = null;
 let totalSavedSeconds = 0;
-let configuredDomain = "gmail.com"; // default fallback
+let configuredDomain = "gmail.com";
+let updateScheduledInterval = null;
 
 // DOM Elements
 const views = {
     dashboard: document.getElementById("view-dashboard"),
     newCampaign: document.getElementById("view-new-campaign"),
-
+    scheduled: document.getElementById("view-scheduled"),
+    scheduledDetails: document.getElementById("view-scheduled-details"),
     campaignDetails: document.getElementById("view-campaign-details"),
 };
 
@@ -34,10 +56,10 @@ document.addEventListener("DOMContentLoaded", () => {
     }
     updateSavedTime();
 
-    // loadPresets();
     setupForms();
-    setupCCHistory(); // Init CC history
+    setupCCHistory();
     setupCampaignDetails();
+    setupScheduleLogic();
 
     // Init Modal references
     modal = document.getElementById("preset-modal");
@@ -48,8 +70,13 @@ document.addEventListener("DOMContentLoaded", () => {
     }
     window.onclick = (e) => {
         if (e.target == modal) modal.classList.add("hidden");
-        // saveModal is defined later, but effectively available when this runs
         if (typeof saveModal !== 'undefined' && e.target == saveModal) saveModal.classList.add("hidden");
+
+        const schedModal = document.getElementById("schedule-modal");
+        if (schedModal && e.target == schedModal) schedModal.classList.add("hidden");
+
+        const confModal = document.getElementById("confirmation-modal");
+        if (confModal && e.target == confModal) confModal.classList.add("hidden");
     }
 });
 
@@ -57,6 +84,19 @@ function initQuill() {
     quill = new Quill('#editor', {
         theme: 'snow',
         placeholder: 'Napisz treść wiadomości...',
+        modules: {
+            toolbar: [
+                [{ 'header': [1, 2, false] }],
+                ['bold', 'italic', 'underline', 'strike'],
+                [{ 'list': 'ordered' }, { 'list': 'bullet' }],
+                ['link', 'clean']
+            ]
+        }
+    });
+
+    window.quillEdit = new Quill('#editor-edit', {
+        theme: 'snow',
+        placeholder: 'Treść wiadomości...',
         modules: {
             toolbar: [
                 [{ 'header': [1, 2, false] }],
@@ -97,7 +137,7 @@ function switchView(viewName) {
     }
 
     if (viewName === "dashboard") loadDashboard();
-    // if (viewName === "newCampaign") loadPresets();
+    if (viewName === "scheduled") loadScheduled();
 }
 
 async function loadDashboard() {
@@ -115,7 +155,6 @@ async function loadDashboard() {
         <td><span class="badge badge-failed">${c.failed_jobs}</span></td>
         <td>${c.total_jobs}</td>
       </tr>
-
     `).join("");
 
         updateSavedTime(campaigns);
@@ -134,7 +173,6 @@ function escapeHTML(str) {
         .replace(/"/g, "&quot;")
         .replace(/'/g, "&#039;");
 }
-
 
 async function loadPresets() {
     try {
@@ -169,8 +207,6 @@ async function loadPresets() {
     }
 }
 
-
-
 async function fetchConfig() {
     try {
         const res = await fetch(`${API_URL}/config`);
@@ -194,7 +230,7 @@ window.deletePreset = async (id) => {
         loadPresets();
     } catch (err) {
         console.error(err);
-        alert("Nie udało się usunąć szablonu.");
+        showToast("Nie udało się usunąć szablonu.", "error");
     }
 };
 
@@ -212,7 +248,6 @@ const saveModal = document.getElementById("save-modal");
 const presetNameInput = document.getElementById("preset-name-input");
 const btnConfirmSave = document.getElementById("btn-confirm-save");
 
-// Close save modal
 const closeSaveModal = document.querySelector(".close-save-modal");
 if (closeSaveModal) {
     closeSaveModal.onclick = () => saveModal.classList.add("hidden");
@@ -228,7 +263,7 @@ if (btnConfirmSave) {
     btnConfirmSave.onclick = async () => {
         const name = presetNameInput.value;
         if (!name) {
-            alert("Podaj nazwę!");
+            showToast("Podaj nazwę!", "warning");
             return;
         }
 
@@ -243,16 +278,15 @@ if (btnConfirmSave) {
             });
 
             if (!res.ok) throw new Error("Server error");
-
-            alert("Szablon zapisany!");
+            showToast("Szablon zapisany!", "success");
             saveModal.classList.add("hidden");
+            loadPresets();
+
         } catch (err) {
             console.error(err);
-            alert("Błąd zapisu szablonu");
+            showToast("Błąd zapisu szablonu", "error");
         }
     };
-} else {
-    console.error("Save button not found in DOM");
 }
 
 function openPresetModal() {
@@ -260,26 +294,53 @@ function openPresetModal() {
     loadPresets();
 }
 
+// Confirmation Modal Function
+window.showConfirmation = (title, message, onConfirm) => {
+    const modal = document.getElementById("confirmation-modal");
+    if (!modal) {
+        if (confirm(message)) onConfirm();
+        return;
+    }
+    const titleEl = document.getElementById("confirmation-title");
+    const msgEl = document.getElementById("confirmation-message");
+    const btnOk = document.getElementById("btn-confirm-ok");
+    const btnCancel = document.getElementById("btn-confirm-cancel");
 
+    titleEl.innerText = title;
+    msgEl.innerText = message;
+    modal.classList.remove("hidden");
+
+    // Clean listeners by cloning
+    const newBtnOk = btnOk.cloneNode(true);
+    btnOk.parentNode.replaceChild(newBtnOk, btnOk);
+
+    const newBtnCancel = btnCancel.cloneNode(true);
+    btnCancel.parentNode.replaceChild(newBtnCancel, btnCancel);
+
+    newBtnOk.onclick = () => {
+        modal.classList.add("hidden");
+        onConfirm();
+    };
+
+    newBtnCancel.onclick = () => {
+        modal.classList.add("hidden");
+    };
+};
 
 function setupForms() {
-    // Campaign Form
     const formCampaign = document.getElementById("form-campaign");
     const fileInput = document.getElementById("file-input");
     const fileListContainer = document.getElementById("file-list-container");
-    let selectedFiles = []; // Array of { id, file, email, status, progress }
+    let selectedFiles = [];
 
-    // File Input Change
     fileInput.addEventListener("change", (e) => {
         handleFiles(e.target.files);
-        fileInput.value = ""; // reset to allow selecting same file again
+        fileInput.value = "";
     });
 
     function handleFiles(files) {
         Array.from(files).forEach(file => {
-            // Generate a unique ID
             const id = Date.now() + Math.random().toString(36).substring(7);
-            // Custom email logic: ..._Surname Name.ext -> name.surname@gmail.com
             const nameStart = file.name.lastIndexOf(' ');
             const surnameStart = file.name.lastIndexOf('_', nameStart);
 
@@ -296,7 +357,6 @@ function setupForms() {
 
                 email = `${normalize(rawName)}.${normalize(rawSurname)}@${configuredDomain}`;
             } else {
-                // Fallback to old logic if pattern not found
                 const base = file.name.replace(/\.[^/.]+$/, "");
                 email = `${base}@${configuredDomain}`;
             }
@@ -328,8 +388,6 @@ function setupForms() {
             return;
         }
 
-        // Build Table
-        // Using style --progress for loading state
         const rows = selectedFiles.map(f => `
             <tr id="file-${f.id}" style="--progress: ${f.progress}%;">
                 <td class="col-name">
@@ -363,21 +421,18 @@ function setupForms() {
         `;
     }
 
-    formCampaign.addEventListener("submit", async (e) => {
-        e.preventDefault();
-
+    window.submitCampaign = async (scheduledFor = null) => {
         const subject = document.querySelector('input[name="subject"]').value;
         const ccEmails = document.querySelector('input[name="cc_emails"]').value;
         const body = quill.root.innerHTML;
 
-        // Basic validation
         if (!subject || quill.getText().trim().length === 0) {
-            alert("Uzupełnij temat i treść.");
+            showToast("Uzupełnij temat i treść.", "warning");
             return;
         }
 
         if (selectedFiles.length === 0) {
-            alert("Dodaj przynajmniej jeden plik.");
+            showToast("Dodaj przynajmniej jeden plik.", "warning");
             return;
         }
 
@@ -385,6 +440,10 @@ function setupForms() {
         formData.append("subject", subject);
         formData.append("cc_emails", ccEmails);
         formData.append("body", body);
+
+        if (scheduledFor) {
+            formData.append("scheduled_for", scheduledFor);
+        }
 
         const fileEmails = {};
         selectedFiles.forEach(f => {
@@ -396,8 +455,6 @@ function setupForms() {
         formData.append("file_emails", JSON.stringify(fileEmails));
 
         try {
-            // Because fetch doesn't report granular upload progress easily, 
-            // we'll just set it to 'uploading' 50% then 'done'.
             selectedFiles.forEach(f => updateFileStatus(f.id, "uploading", 50));
 
             const res = await fetch(`${API_URL}/batches`, {
@@ -411,16 +468,17 @@ function setupForms() {
             }
 
             const data = await res.json();
-            // alert(`Zlecono wysyłanie! Zakolejkowano: ${data.created_jobs}, Pominięto: ${data.skipped_jobs}`);
 
-            // Save CC to history
             if (ccEmails) saveCCHistory(ccEmails);
 
-            // Switch to details view
-            switchView("campaignDetails");
-            loadCampaignDetails(data.campaign_id);
+            if (data.status === 'scheduled') {
+                showToast("Wiadomość została zaplanowana!", "success");
+                switchView("scheduled");
+            } else {
+                switchView("campaignDetails");
+                loadCampaignDetails(data.campaign_id);
+            }
 
-            // Clear form
             selectedFiles = [];
             renderFileList();
             document.querySelector('input[name="subject"]').value = "";
@@ -428,8 +486,14 @@ function setupForms() {
             quill.setContents([]);
         } catch (err) {
             console.error(err);
-            alert("Błąd podczas wysyłania: " + err.message);
+            showToast("Błąd podczas wysyłania: " + err.message, "error");
         }
+    };
+
+
+    formCampaign.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        window.submitCampaign(null);
     });
 
     function updateFileStatus(id, status, progress) {
@@ -442,15 +506,414 @@ function setupForms() {
         } else if (status === 'done') {
             row.style.setProperty('--progress', `100%`);
             row.classList.remove('uploading');
-            row.classList.add('done'); // Could change color green
+            row.classList.add('done');
         }
     }
-
-    // History Search
 
     document.getElementById("btn-save-preset").addEventListener("click", openSaveModal);
     document.getElementById("btn-load-preset").addEventListener("click", openPresetModal);
 }
+
+
+function setupScheduleLogic() {
+    const modal = document.getElementById("schedule-modal");
+    const openBtn = document.getElementById("btn-open-schedule");
+    const confirmBtn = document.getElementById("btn-confirm-schedule");
+    const closeBtn = document.querySelector(".close-schedule-modal");
+    const cancelBtn = document.querySelector(".close-schedule-modal-btn");
+
+    const calendarContainer = document.getElementById("schedule-calendar-container");
+    const timeInput = document.getElementById("schedule-time-input");
+    const errorMsg = document.getElementById("schedule-error-msg");
+
+    let fpDate = null;
+    let fpTime = null;
+
+    if (calendarContainer) {
+        fpDate = flatpickr(calendarContainer, {
+            inline: true,
+            enableTime: false,
+            dateFormat: "Y-m-d",
+            defaultDate: new Date(),
+            locale: "pl",
+            minDate: "today",
+            disableMobile: "true",
+            onChange: function () {
+                validateDateTime();
+            }
+        });
+    }
+
+    if (timeInput) {
+        fpTime = flatpickr(timeInput, {
+            enableTime: true,
+            noCalendar: true,
+            dateFormat: "H:i",
+            time_24hr: true,
+            defaultDate: new Date(),
+            locale: "pl",
+            onChange: function () {
+                validateDateTime();
+            }
+        });
+    }
+
+    function validateDateTime() {
+        if (!fpDate || !fpTime) return false;
+
+        const dateObj = fpDate.selectedDates[0];
+        const timeObj = fpTime.selectedDates[0];
+
+        if (!dateObj || !timeObj) return false;
+
+        const combined = new Date(dateObj);
+        combined.setHours(timeObj.getHours());
+        combined.setMinutes(timeObj.getMinutes());
+        combined.setSeconds(0);
+
+        const now = new Date();
+        const diff = combined - now;
+
+        if (diff < 120 * 1000) {
+            showError("Wybierz czas co najmniej 2 minuty w przyszłość.");
+            confirmBtn.disabled = true;
+            confirmBtn.style.opacity = "0.5";
+            return false;
+        }
+
+        hideError();
+        confirmBtn.disabled = false;
+        confirmBtn.style.opacity = "1";
+        return combined;
+    }
+
+    function showError(msg) {
+        if (errorMsg) {
+            errorMsg.innerText = msg;
+            errorMsg.classList.remove("hidden");
+        }
+    }
+
+    function hideError() {
+        if (errorMsg) errorMsg.classList.add("hidden");
+    }
+
+    if (openBtn) {
+        openBtn.onclick = () => {
+            modal.classList.remove("hidden");
+            const now = new Date();
+            const nextHour = new Date(now.getTime() + 60 * 60 * 1000);
+
+            if (fpDate) fpDate.setDate(now, true);
+            if (fpTime) fpTime.setDate(nextHour, true);
+
+            validateDateTime();
+        };
+    }
+
+    const closeModalFunc = () => modal.classList.add("hidden");
+
+    if (closeBtn) closeBtn.onclick = closeModalFunc;
+    if (cancelBtn) cancelBtn.onclick = closeModalFunc;
+
+    if (confirmBtn) {
+        confirmBtn.onclick = async () => {
+            const validDate = validateDateTime();
+            if (!validDate) {
+                if (!fpDate || !fpTime || !fpDate.selectedDates[0] || !fpTime.selectedDates[0]) {
+                    showError("Wybierz datę i godzinę!");
+                }
+                return;
+            }
+
+            const isoTime = validDate.toISOString();
+
+            if (window.reschedulingId) {
+                try {
+                    const formData = new FormData();
+                    formData.append("start_date", isoTime);
+                    const r = await fetch(`${API_URL}/campaigns/${window.reschedulingId}/reschedule`, {
+                        method: 'PUT',
+                        body: formData
+                    });
+                    if (r.ok) {
+                        showToast("Zmieniono czas wysyłki!", "success");
+                        modal.classList.add("hidden");
+                        loadScheduledDetails(window.reschedulingId);
+                        window.reschedulingId = null;
+                    } else {
+                        showToast("Błąd zmiany czasu.", "error");
+                    }
+                } catch (e) {
+                    showToast("Błąd: " + e, "error");
+                }
+            } else {
+                window.submitCampaign(isoTime);
+                modal.classList.add("hidden");
+            }
+        };
+    }
+}
+
+
+async function loadScheduled() {
+    const tbody = document.querySelector("#scheduled-table tbody");
+    tbody.innerHTML = '<tr><td colspan="5">Ładowanie...</td></tr>';
+
+    if (updateScheduledInterval) clearInterval(updateScheduledInterval);
+
+    try {
+        const res = await fetch(`${API_URL}/scheduled`);
+        const campaigns = await res.json();
+
+        if (campaigns.length === 0) {
+            tbody.innerHTML = '<tr><td colspan="5">Brak zaplanowanych wiadomości.</td></tr>';
+            return;
+        }
+
+        tbody.innerHTML = campaigns.map(c => `
+            <tr onclick="switchView('scheduledDetails'); loadScheduledDetails(${c.id})" style="cursor: pointer; transition: background 0.2s;" onmouseover="this.style.background='var(--bg)'" onmouseout="this.style.background='transparent'">
+                <td>${c.id}</td>
+                <td>${escapeHTML(c.subject)}</td>
+                <td>
+                    ${new Date(c.scheduled_for).toLocaleString([], { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })}
+                    <div class="countdown" data-target="${c.scheduled_for}" style="font-size:0.85em; color:var(--primary); font-weight:bold;">...</div>
+                </td>
+                <td>${c.total_jobs}</td>
+                <td>
+                    ${c.status === 'cancelled'
+                ? '<span class="badge badge-failed">Anulowano</span>'
+                : '<span class="badge badge-warning">Oczekuje</span>'}
+                </td>
+            </tr>
+        `).join("");
+
+        updateCountdowns();
+        updateScheduledInterval = setInterval(updateCountdowns, 1000);
+
+    } catch (e) {
+        console.error(e);
+        tbody.innerHTML = '<tr><td colspan="5" style="color:red">Błąd ładowania.</td></tr>';
+    }
+}
+
+async function handleAddFiles(files) {
+    if (!currentScheduledId) return;
+
+    const fileEmails = {};
+    const formData = new FormData();
+
+    Array.from(files).forEach(file => {
+        const nameStart = file.name.lastIndexOf(' ');
+        const surnameStart = file.name.lastIndexOf('_', nameStart);
+        let email = '';
+
+        if (nameStart > -1 && surnameStart > -1 && surnameStart < nameStart) {
+            const rawName = file.name.substring(nameStart + 1, file.name.lastIndexOf('.'));
+            const rawSurname = file.name.substring(surnameStart + 1, nameStart);
+            const normalize = (str) => str.toLowerCase()
+                .replace(/ą/g, 'a').replace(/ć/g, 'c').replace(/ę/g, 'e')
+                .replace(/ł/g, 'l').replace(/ń/g, 'n').replace(/ó/g, 'o')
+                .replace(/ś/g, 's').replace(/ź/g, 'z').replace(/ż/g, 'z');
+            email = `${normalize(rawName)}.${normalize(rawSurname)}@${configuredDomain}`;
+        } else {
+            const base = file.name.replace(/\.[^/.]+$/, "");
+            email = `${base}@${configuredDomain}`;
+        }
+
+        formData.append("files", file);
+        fileEmails[file.name] = email;
+    });
+
+    formData.append("file_emails", JSON.stringify(fileEmails));
+
+    try {
+        const res = await fetch(`${API_URL}/campaigns/${currentScheduledId}/files`, {
+            method: "POST",
+            body: formData
+        });
+
+        if (res.ok) {
+            showToast("Dodano pliki!", "success");
+            loadScheduledDetails(currentScheduledId);
+        } else {
+            showToast("Błąd dodawania plików", "error");
+        }
+    } catch (e) {
+        console.error(e);
+        showToast("Błąd: " + e, "error");
+    }
+}
+
+// Scheduled Details & Editing
+let currentScheduledId = null;
+
+async function loadScheduledDetails(id) {
+    currentScheduledId = id;
+    document.getElementById("scheduled-detail-id").innerText = `#${id}`;
+
+    // Load data
+    try {
+        const res = await fetch(`${API_URL}/batches/${id}`);
+        if (!res.ok) throw new Error("Fetch error");
+        const data = await res.json();
+        const c = data.campaign;
+
+        // Populate Form
+        document.getElementById("edit-subject").value = c.subject;
+        document.getElementById("edit-cc").value = c.cc_emails || "";
+        window.quillEdit.root.innerHTML = c.body;
+
+        // Display Scheduled Time
+        let timeDisplay = document.getElementById("scheduled-time-display");
+        if (!timeDisplay) {
+            const h2 = document.querySelector("#view-scheduled-details h2");
+            timeDisplay = document.createElement("span");
+            timeDisplay.id = "scheduled-time-display";
+            timeDisplay.style.fontSize = "0.6em";
+            timeDisplay.style.marginLeft = "1rem";
+            timeDisplay.style.color = "var(--primary)";
+            h2.appendChild(timeDisplay);
+        }
+
+        const dt = new Date(c.scheduled_for);
+        timeDisplay.innerText = `Wysyłka: ${dt.toLocaleString([], { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })}`;
+
+        // Render Jobs
+        const tbody = document.querySelector("#scheduled-jobs-table tbody");
+        tbody.innerHTML = data.jobs.map(j => {
+            const isCancelled = j.status === 'cancelled';
+            const style = isCancelled ? 'text-decoration: line-through; opacity: 0.5;' : '';
+            return `
+             <tr style="${style}">
+                 <td>
+                     <input type="email" class="form-control" value="${escapeHTML(j.to_email)}" 
+                        onchange="updateJobEmail(${j.id}, this.value)" 
+                        style="width:100%; min-width:200px;"
+                        ${isCancelled ? 'disabled' : ''}>
+                 </td>
+                 <td>${j.file_path.split('/').pop()}</td>
+                 <td>
+                     ${!isCancelled ? `<button class="btn-icon-remove" onclick="deleteJob(${j.id})">&times;</button>` : ''}
+                 </td>
+             </tr>
+        `}).join("");
+
+        // Setup Buttons
+        document.getElementById("btn-reschedule-campaign").onclick = () => {
+            window.reschedulingId = id;
+            document.getElementById("schedule-modal").classList.remove("hidden");
+        };
+
+        document.getElementById("btn-cancel-campaign").onclick = () => window.cancelCampaign(id);
+
+        document.getElementById("btn-save-campaign-changes").onclick = async () => {
+            const subject = document.getElementById("edit-subject").value;
+            const body = window.quillEdit.root.innerHTML;
+            const cc = document.getElementById("edit-cc").value;
+
+            const formData = new FormData();
+            formData.append("subject", subject);
+            formData.append("body", body);
+            formData.append("cc_emails", cc);
+
+            try {
+                const r = await fetch(`${API_URL}/campaigns/${id}`, {
+                    method: 'PUT',
+                    body: formData
+                });
+                if (r.ok) showToast("Zapisano zmiany!", "success");
+                else showToast("Błąd zapisu", "error");
+            } catch (e) {
+                showToast("Błąd: " + e, "error");
+            }
+        };
+
+        const addFilesInput = document.getElementById("add-files-input");
+        addFilesInput.onchange = (e) => {
+            if (e.target.files.length > 0) {
+                handleAddFiles(e.target.files);
+                e.target.value = "";
+            }
+        };
+
+    } catch (e) {
+        console.error(e);
+        showToast("Błąd ładowania szczegółów", "error");
+    }
+}
+
+window.deleteJob = async (id) => {
+    window.showConfirmation("Anulowanie odbiorcy", "Czy na pewno chcesz anulować tego odbiorcę?", async () => {
+        try {
+            await fetch(`${API_URL}/jobs/${id}`, { method: "DELETE" });
+            showToast("Odbiorca anulowany", "success");
+            loadScheduledDetails(currentScheduledId);
+        } catch (e) {
+            console.error(e);
+            showToast("Błąd: " + e, "error");
+        }
+    });
+};
+
+window.updateJobEmail = async (id, newEmail) => {
+    if (!newEmail || !newEmail.includes("@")) {
+        showToast("Podaj poprawny email", "warning");
+        return;
+    }
+    const formData = new FormData();
+    formData.append("to_email", newEmail);
+
+    try {
+        const res = await fetch(`${API_URL}/jobs/${id}`, {
+            method: "PUT",
+            body: formData
+        });
+        if (res.ok) {
+            console.log("Email updated");
+        } else {
+            showToast("Błąd aktualizacji emaila", "error");
+            loadScheduledDetails(currentScheduledId);
+        }
+    } catch (e) {
+        console.error(e);
+        showToast("Błąd: " + e, "error");
+    }
+};
+
+function updateCountdowns() {
+    document.querySelectorAll(".countdown").forEach(el => {
+        const target = new Date(el.dataset.target);
+        const now = new Date();
+        const diff = target - now;
+
+        if (diff <= 0) {
+            el.innerText = "Wysyłanie...";
+        } else {
+            const d = Math.floor(diff / (1000 * 60 * 60 * 24));
+            const h = Math.floor((diff % (1000 * 60 * 60 * 24)) / (1000 * 60 * 60));
+            const m = Math.floor((diff % (1000 * 60 * 60)) / (1000 * 60));
+            const s = Math.floor((diff % (1000 * 60)) / 1000);
+            el.innerText = `Pozostało: ${d}d ${h}h ${m}m ${s}s`;
+        }
+    });
+}
+
+window.cancelCampaign = async (id) => {
+    window.showConfirmation("Anulowanie wysyłki", "Czy na pewno chcesz anulować tę wysyłkę?", async () => {
+        try {
+            await fetch(`${API_URL}/campaigns/${id}`, { method: "DELETE" });
+            showToast("Wysyłka anulowana", "success");
+            if (currentView === 'scheduledDetails') {
+                switchView('scheduled');
+            } else {
+                loadScheduled();
+            }
+        } catch (e) {
+            showToast("Błąd anulowania", "error");
+        }
+    });
+};
 
 let currentCampaignId = null;
 
@@ -463,18 +926,9 @@ function setupCampaignDetails() {
 async function loadCampaignDetails(id) {
     currentCampaignId = id;
 
-    // Clear previous state only if it's a fresh load (not a background update)
-    // We can rely on whether updateCampaignInterval is set or we can just always clear if we are starting polling
-    // But better UX: if this is called from switchView, clear. If from interval, don't clear.
-    // However, simplest logic: always clear initially if we are switching to it.
-    // The interval will just call 'fetch' part.
-
-    // Let's split this. internalLoadCampaignDetails that doesn't clear UI
-
     if (updateCampaignInterval) clearInterval(updateCampaignInterval);
     updateCampaignInterval = setInterval(() => internalLoadCampaignDetails(id), 2000);
 
-    // Initial load
     document.querySelector("#campaign-jobs-table tbody").innerHTML = '<tr><td colspan="6" style="text-align:center">Ładowanie...</td></tr>';
     document.getElementById("campaign-detail-id").innerText = `#${id}`;
     document.getElementById("campaign-detail-subject").innerText = "Ładowanie...";
@@ -489,12 +943,11 @@ async function internalLoadCampaignDetails(id) {
         if (!res.ok) throw new Error("Campaign fetch error");
         const data = await res.json();
 
-        const { campaign, jobs } = data; // jobs is array
+        const { campaign, jobs } = data;
 
         document.getElementById("campaign-detail-subject").innerText = campaign.subject;
         document.getElementById("campaign-detail-body").innerHTML = campaign.body;
 
-        // Calculate stats
         const total = jobs.length;
         const sent = jobs.filter(j => j.status === 'sent').length;
         const failed = jobs.filter(j => j.status === 'failed').length;
@@ -567,15 +1020,10 @@ async function updateSavedTime(campaignsData = null) {
             campaigns = await res.json();
         }
 
-        // Count all sent jobs
         const totalSent = campaigns.reduce((acc, c) => acc + (c.sent_jobs || 0), 0);
-
-        // Calculate saved seconds (20s per email)
         totalSavedSeconds = totalSent * 20;
 
-        // Save to variable/storage as requested
         localStorage.setItem('savedSeconds', totalSavedSeconds);
-
         renderSavedTime(totalSavedSeconds);
     } catch (err) {
         console.error("Failed to update saved time", err);
@@ -598,44 +1046,24 @@ function renderSavedTime(seconds) {
     }
     el.innerText = text;
 }
-el.innerText = text;
 
-
-// CC History Functions
 function setupCCHistory() {
     const datalist = document.getElementById("cc-history");
     if (!datalist) return;
 
     const history = JSON.parse(localStorage.getItem("cc_history") || "[]");
-
-    // Sort by most recently used (although simple array push puts new at end, we might want to reverse)
-    // Let's just show all unique ones.
     datalist.innerHTML = history.map(email => `<option value="${email}">`).join("");
 }
 
 function saveCCHistory(newEmailStr) {
     if (!newEmailStr) return;
 
-    // Split by comma in case user typed multiple matching ones manually, 
-    // but usually user types one string. 
-    // We treat the whole string as one "entry" if it's a combo, 
-    // OR we can split and save individual emails. 
-    // The requirement says "proponowało w postaci listy". 
-    // Often CC is a specific group. Let's save the *string* entered if it's not too long, 
-    // or better, split and save unique emails?
-    // If user types "a@b.com, c@d.com", next time they might want just "a@b.com".
-    // Let's save the exact string they typed as a "preset" AND individual emails? 
-    // Simplest approach: Save the exact string as a suggestion.
-
     let history = JSON.parse(localStorage.getItem("cc_history") || "[]");
-
-    // Remove if exists to push to top
     history = history.filter(e => e !== newEmailStr);
     history.unshift(newEmailStr);
 
-    // Limit to 20
     if (history.length > 20) history = history.slice(0, 20);
 
     localStorage.setItem("cc_history", JSON.stringify(history));
-    setupCCHistory(); // refresh datalist
+    setupCCHistory();
 }
