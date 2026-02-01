@@ -14,9 +14,6 @@
 
   <!-- Quill CSS -->
   <link href="https://cdn.quilljs.com/1.3.6/quill.snow.css" rel="stylesheet">
-  <!-- Flatpickr CSS -->
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/flatpickr/dist/flatpickr.min.css">
-  <link rel="stylesheet" type="text/css" href="https://npmcdn.com/flatpickr/dist/themes/material_blue.css">
 
   <link rel="stylesheet" href="style.css">
 </head>
@@ -36,11 +33,12 @@
         <a class="nav-item" data-target="newCampaign">
           + Nowa wiadomość
         </a>
-        <a class="nav-item active" data-target="dashboard">
-          Historia wiadomości
-        </a>
         <a class="nav-item" data-target="scheduled">
           Zaplanowane wiadomości
+          <span id="scheduled-count-badge" class="nav-badge hidden"></span>
+        </a>
+        <a class="nav-item active" data-target="dashboard">
+          Historia wiadomości
         </a>
       </nav>
 
@@ -139,8 +137,9 @@
       <div id="view-campaign-details" class="hidden">
         <div class="flex" style="justify-content: space-between; align-items: center; margin-bottom: 1rem;">
           <div class="flex" style="gap:1rem; align-items:center;">
-            <button class="btn btn-outline" onclick="switchView('dashboard')">← Wróć</button>
-            <h1>Status Zadania <span id="campaign-detail-id" style="color: var(--primary);">#</span></h1>
+            <button class="btn btn-outline" onclick="switchView('dashboard')" style="height: 40px;">← Wróć</button>
+            <h1 style="margin: 0; line-height: 40px;">Status Zadania <span id="campaign-detail-id"
+                style="color: var(--primary);">#</span></h1>
           </div>
           <button id="btn-refresh-campaign" class="btn btn-outline">Odśwież</button>
         </div>
@@ -201,8 +200,9 @@
       <div id="view-scheduled-details" class="hidden">
         <div class="flex" style="justify-content: space-between; align-items: center; margin-bottom: 1rem;">
           <div class="flex" style="gap:1rem; align-items:center;">
-            <button class="btn btn-outline" onclick="switchView('scheduled')">← Wróć</button>
-            <h2>Edycja wysyłki <span id="scheduled-detail-id"></span></h2>
+            <button class="btn btn-outline" onclick="switchView('scheduled')" style="height: 40px;">← Wróć</button>
+            <h1 style="margin: 0; line-height: 40px;">Edycja wysyłki <span id="scheduled-detail-id"
+                style="color: var(--primary);"></span></h1>
           </div>
           <div class="flex" style="gap:0.5rem">
             <button class="btn btn-outline" id="btn-reschedule-campaign"
@@ -288,45 +288,123 @@
   <div id="schedule-modal" class="modal hidden">
     <div class="modal-content schedule-modal-content">
       <div class="flex" style="justify-content: space-between; margin-bottom: 1.5rem; align-items: center;">
-        <h2 style="margin:0; font-size: 1.5rem;">Zaplanuj wysyłkę</h2>
-        <span class="close-schedule-modal"
-          style="cursor:pointer; font-size:1.5rem; color: var(--text-muted);">&times;</span>
+        <h2 style="margin:0; font-size: 1.5rem; font-weight: 700;">Zaplanuj wysyłkę</h2>
+        <button class="close-schedule-modal"
+          style="cursor:pointer; background: none; border: none; font-size:1.75rem; color: var(--text-muted); line-height: 1; padding: 0.25rem;">&times;</button>
       </div>
 
       <div class="schedule-container">
         <!-- Left: Date -->
         <div class="schedule-section">
-          <label class="schedule-label">Wybierz datę</label>
-          <div id="schedule-calendar-container"></div>
+          <label class="schedule-label">
+            <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" fill="none" viewBox="0 0 24 24"
+              stroke="currentColor">
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z" />
+            </svg>
+            Wybierz datę
+          </label>
+          <div id="schedule-calendar-container" class="custom-datepicker">
+            <div class="datepicker-header">
+              <button type="button" class="datepicker-nav-btn" id="dp-prev-month">
+                <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" fill="none" viewBox="0 0 24 24"
+                  stroke="currentColor">
+                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 19l-7-7 7-7" />
+                </svg>
+              </button>
+              <span class="datepicker-title" id="dp-month-year"></span>
+              <button type="button" class="datepicker-nav-btn" id="dp-next-month">
+                <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" fill="none" viewBox="0 0 24 24"
+                  stroke="currentColor">
+                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7" />
+                </svg>
+              </button>
+            </div>
+            <div class="datepicker-weekdays">
+              <span class="datepicker-weekday">Pn</span>
+              <span class="datepicker-weekday">Wt</span>
+              <span class="datepicker-weekday">Śr</span>
+              <span class="datepicker-weekday">Cz</span>
+              <span class="datepicker-weekday">Pt</span>
+              <span class="datepicker-weekday">Sb</span>
+              <span class="datepicker-weekday">Nd</span>
+            </div>
+            <div class="datepicker-days" id="dp-days-grid"></div>
+          </div>
         </div>
 
         <!-- Right: Time & Info -->
         <div class="schedule-section time-section">
-          <label class="schedule-label">Wybierz godzinę</label>
-          <div class="time-picker-wrapper">
-            <input type="text" id="schedule-time-input" placeholder="00:00">
-            <div class="time-icon">
-              <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" fill="none" viewBox="0 0 24 24"
-                stroke="currentColor">
-                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
-                  d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
-              </svg>
+          <label class="schedule-label">
+            <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" fill="none" viewBox="0 0 24 24"
+              stroke="currentColor">
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
+            </svg>
+            Wybierz godzinę
+          </label>
+          <div class="custom-timepicker">
+            <div class="timepicker-display">
+              <div class="timepicker-segment">
+                <button type="button" class="timepicker-btn" id="tp-hour-up">
+                  <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="none" viewBox="0 0 24 24"
+                    stroke="currentColor">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 15l7-7 7 7" />
+                  </svg>
+                </button>
+                <span class="timepicker-value" id="tp-hour">12</span>
+                <button type="button" class="timepicker-btn" id="tp-hour-down">
+                  <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="none" viewBox="0 0 24 24"
+                    stroke="currentColor">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7" />
+                  </svg>
+                </button>
+                <span class="timepicker-label">Godzina</span>
+              </div>
+              <span class="timepicker-separator">:</span>
+              <div class="timepicker-segment">
+                <button type="button" class="timepicker-btn" id="tp-minute-up">
+                  <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="none" viewBox="0 0 24 24"
+                    stroke="currentColor">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 15l7-7 7 7" />
+                  </svg>
+                </button>
+                <span class="timepicker-value" id="tp-minute">00</span>
+                <button type="button" class="timepicker-btn" id="tp-minute-down">
+                  <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="none" viewBox="0 0 24 24"
+                    stroke="currentColor">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7" />
+                  </svg>
+                </button>
+                <span class="timepicker-label">Minuta</span>
+              </div>
             </div>
           </div>
 
           <div id="schedule-error-msg" class="schedule-error hidden">
-            <!-- Error text -->
+            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="none" viewBox="0 0 24 24"
+              stroke="currentColor">
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
+            </svg>
+            <span id="schedule-error-text"></span>
           </div>
 
-          <p class="text-muted small-text" style="margin-top: auto;">
-            Wiadomość zostanie wysłana automatycznie w wybranym terminie.
-          </p>
+          <div class="schedule-info">
+            <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" fill="none" viewBox="0 0 24 24"
+              stroke="currentColor">
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+            </svg>
+            <span>Wiadomość zostanie wysłana automatycznie w wybranym terminie. Możesz anulować lub zmienić czas wysyłki
+              w zakładce "Zaplanowane wiadomości".</span>
+          </div>
         </div>
       </div>
 
       <div class="modal-actions" style="margin-top: 2rem; display: flex; justify-content: flex-end; gap: 1rem;">
-        <button class="btn btn-outline close-schedule-modal-btn">Anuluj</button>
-        <button id="btn-confirm-schedule" class="btn warning">
+        <button type="button" class="btn btn-outline close-schedule-modal-btn">Anuluj</button>
+        <button type="button" id="btn-confirm-schedule" class="btn">
           Zaplanuj wysyłkę
         </button>
       </div>
@@ -347,10 +425,7 @@
 
   <!-- Quill JS -->
   <script src="https://cdn.quilljs.com/1.3.6/quill.js"></script>
-  <!-- Flatpickr JS -->
-  <script src="https://cdn.jsdelivr.net/npm/flatpickr"></script>
-  <script src="https://npmcdn.com/flatpickr/dist/l10n/pl.js"></script>
-  <script src="app.js?v=3"></script>
+  <script src="app.js?v=4"></script>
 </body>
 
 </html>

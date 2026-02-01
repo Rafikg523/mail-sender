@@ -60,6 +60,7 @@ document.addEventListener("DOMContentLoaded", () => {
     setupCCHistory();
     setupCampaignDetails();
     setupScheduleLogic();
+    updateScheduledBadge();
 
     // Init Modal references
     modal = document.getElementById("preset-modal");
@@ -137,7 +138,10 @@ function switchView(viewName) {
     }
 
     if (viewName === "dashboard") loadDashboard();
-    if (viewName === "scheduled") loadScheduled();
+    if (viewName === "scheduled") {
+        loadScheduled();
+        updateScheduledBadge();
+    }
 }
 
 async function loadDashboard() {
@@ -474,6 +478,7 @@ function setupForms() {
             if (data.status === 'scheduled') {
                 showToast("Wiadomość została zaplanowana!", "success");
                 switchView("scheduled");
+                updateScheduledBadge();
             } else {
                 switchView("campaignDetails");
                 loadCampaignDetails(data.campaign_id);
@@ -521,75 +526,164 @@ function setupScheduleLogic() {
     const confirmBtn = document.getElementById("btn-confirm-schedule");
     const closeBtn = document.querySelector(".close-schedule-modal");
     const cancelBtn = document.querySelector(".close-schedule-modal-btn");
-
-    const calendarContainer = document.getElementById("schedule-calendar-container");
-    const timeInput = document.getElementById("schedule-time-input");
     const errorMsg = document.getElementById("schedule-error-msg");
+    const errorText = document.getElementById("schedule-error-text");
 
-    let fpDate = null;
-    let fpTime = null;
+    // Datepicker state
+    let currentMonth = new Date().getMonth();
+    let currentYear = new Date().getFullYear();
+    let selectedDate = new Date();
 
-    if (calendarContainer) {
-        fpDate = flatpickr(calendarContainer, {
-            inline: true,
-            enableTime: false,
-            dateFormat: "Y-m-d",
-            defaultDate: new Date(),
-            locale: "pl",
-            minDate: "today",
-            disableMobile: "true",
-            onChange: function () {
-                validateDateTime();
-            }
-        });
+    // Timepicker state
+    let selectedHour = 12;
+    let selectedMinute = 0;
+
+    // DOM elements
+    const monthYearEl = document.getElementById("dp-month-year");
+    const daysGrid = document.getElementById("dp-days-grid");
+    const prevMonthBtn = document.getElementById("dp-prev-month");
+    const nextMonthBtn = document.getElementById("dp-next-month");
+    const hourEl = document.getElementById("tp-hour");
+    const minuteEl = document.getElementById("tp-minute");
+    const hourUpBtn = document.getElementById("tp-hour-up");
+    const hourDownBtn = document.getElementById("tp-hour-down");
+    const minuteUpBtn = document.getElementById("tp-minute-up");
+    const minuteDownBtn = document.getElementById("tp-minute-down");
+
+    const MONTHS_PL = [
+        'Styczeń', 'Luty', 'Marzec', 'Kwiecień', 'Maj', 'Czerwiec',
+        'Lipiec', 'Sierpień', 'Wrzesień', 'Październik', 'Listopad', 'Grudzień'
+    ];
+
+    function renderCalendar() {
+        if (!monthYearEl || !daysGrid) return;
+
+        monthYearEl.textContent = `${MONTHS_PL[currentMonth]} ${currentYear}`;
+
+        // Clear grid
+        daysGrid.innerHTML = '';
+
+        // First day of month (0 = Sunday, we want Monday = 0)
+        const firstDay = new Date(currentYear, currentMonth, 1);
+        let startDay = firstDay.getDay() - 1;
+        if (startDay < 0) startDay = 6; // Sunday becomes 6
+
+        // Days in current month
+        const daysInMonth = new Date(currentYear, currentMonth + 1, 0).getDate();
+
+        // Days in previous month
+        const daysInPrevMonth = new Date(currentYear, currentMonth, 0).getDate();
+
+        // Today for comparison
+        const today = new Date();
+        today.setHours(0, 0, 0, 0);
+
+        // Create day buttons
+        // Previous month days
+        for (let i = startDay - 1; i >= 0; i--) {
+            const day = daysInPrevMonth - i;
+            const btn = createDayButton(day, true, true);
+            daysGrid.appendChild(btn);
+        }
+
+        // Current month days
+        for (let i = 1; i <= daysInMonth; i++) {
+            const date = new Date(currentYear, currentMonth, i);
+            date.setHours(0, 0, 0, 0);
+            const isDisabled = date < today;
+            const isToday = date.getTime() === today.getTime();
+            const isSelected = selectedDate &&
+                date.getDate() === selectedDate.getDate() &&
+                date.getMonth() === selectedDate.getMonth() &&
+                date.getFullYear() === selectedDate.getFullYear();
+
+            const btn = createDayButton(i, false, isDisabled, isToday, isSelected, date);
+            daysGrid.appendChild(btn);
+        }
+
+        // Next month days (fill remaining slots)
+        const totalCells = daysGrid.children.length;
+        const remaining = (7 - (totalCells % 7)) % 7;
+        for (let i = 1; i <= remaining; i++) {
+            const btn = createDayButton(i, true, true);
+            daysGrid.appendChild(btn);
+        }
     }
 
-    if (timeInput) {
-        fpTime = flatpickr(timeInput, {
-            enableTime: true,
-            noCalendar: true,
-            dateFormat: "H:i",
-            time_24hr: true,
-            defaultDate: new Date(),
-            locale: "pl",
-            onChange: function () {
+    function createDayButton(day, isOtherMonth, isDisabled, isToday = false, isSelected = false, date = null) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'datepicker-day';
+        btn.textContent = day;
+
+        if (isOtherMonth) btn.classList.add('other-month');
+        if (isDisabled) btn.classList.add('disabled');
+        if (isToday) btn.classList.add('today');
+        if (isSelected) btn.classList.add('selected');
+
+        if (!isDisabled && !isOtherMonth && date) {
+            btn.addEventListener('click', () => {
+                selectedDate = date;
+                renderCalendar();
                 validateDateTime();
-            }
-        });
+            });
+        }
+
+        return btn;
+    }
+
+    function updateTimeDisplay() {
+        if (hourEl) hourEl.textContent = String(selectedHour).padStart(2, '0');
+        if (minuteEl) minuteEl.textContent = String(selectedMinute).padStart(2, '0');
+    }
+
+    function changeHour(delta) {
+        selectedHour = (selectedHour + delta + 24) % 24;
+        updateTimeDisplay();
+        validateDateTime();
+    }
+
+    function changeMinute(delta) {
+        selectedMinute = (selectedMinute + delta + 60) % 60;
+        updateTimeDisplay();
+        validateDateTime();
     }
 
     function validateDateTime() {
-        if (!fpDate || !fpTime) return false;
+        if (!selectedDate) {
+            showError("Wybierz datę!");
+            return false;
+        }
 
-        const dateObj = fpDate.selectedDates[0];
-        const timeObj = fpTime.selectedDates[0];
-
-        if (!dateObj || !timeObj) return false;
-
-        const combined = new Date(dateObj);
-        combined.setHours(timeObj.getHours());
-        combined.setMinutes(timeObj.getMinutes());
+        const combined = new Date(selectedDate);
+        combined.setHours(selectedHour);
+        combined.setMinutes(selectedMinute);
         combined.setSeconds(0);
+        combined.setMilliseconds(0);
 
         const now = new Date();
         const diff = combined - now;
 
         if (diff < 120 * 1000) {
             showError("Wybierz czas co najmniej 2 minuty w przyszłość.");
-            confirmBtn.disabled = true;
-            confirmBtn.style.opacity = "0.5";
+            if (confirmBtn) {
+                confirmBtn.disabled = true;
+                confirmBtn.style.opacity = "0.5";
+            }
             return false;
         }
 
         hideError();
-        confirmBtn.disabled = false;
-        confirmBtn.style.opacity = "1";
+        if (confirmBtn) {
+            confirmBtn.disabled = false;
+            confirmBtn.style.opacity = "1";
+        }
         return combined;
     }
 
     function showError(msg) {
-        if (errorMsg) {
-            errorMsg.innerText = msg;
+        if (errorMsg && errorText) {
+            errorText.textContent = msg;
             errorMsg.classList.remove("hidden");
         }
     }
@@ -598,15 +692,52 @@ function setupScheduleLogic() {
         if (errorMsg) errorMsg.classList.add("hidden");
     }
 
+    // Navigation buttons
+    if (prevMonthBtn) {
+        prevMonthBtn.addEventListener('click', () => {
+            currentMonth--;
+            if (currentMonth < 0) {
+                currentMonth = 11;
+                currentYear--;
+            }
+            renderCalendar();
+        });
+    }
+
+    if (nextMonthBtn) {
+        nextMonthBtn.addEventListener('click', () => {
+            currentMonth++;
+            if (currentMonth > 11) {
+                currentMonth = 0;
+                currentYear++;
+            }
+            renderCalendar();
+        });
+    }
+
+    // Time buttons
+    if (hourUpBtn) hourUpBtn.addEventListener('click', () => changeHour(1));
+    if (hourDownBtn) hourDownBtn.addEventListener('click', () => changeHour(-1));
+    if (minuteUpBtn) minuteUpBtn.addEventListener('click', () => changeMinute(5));
+    if (minuteDownBtn) minuteDownBtn.addEventListener('click', () => changeMinute(-5));
+
+    // Open modal
     if (openBtn) {
         openBtn.onclick = () => {
             modal.classList.remove("hidden");
+
+            // Reset to current date/time + 1 hour
             const now = new Date();
             const nextHour = new Date(now.getTime() + 60 * 60 * 1000);
 
-            if (fpDate) fpDate.setDate(now, true);
-            if (fpTime) fpTime.setDate(nextHour, true);
+            currentMonth = now.getMonth();
+            currentYear = now.getFullYear();
+            selectedDate = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+            selectedHour = nextHour.getHours();
+            selectedMinute = 0;
 
+            renderCalendar();
+            updateTimeDisplay();
             validateDateTime();
         };
     }
@@ -620,7 +751,7 @@ function setupScheduleLogic() {
         confirmBtn.onclick = async () => {
             const validDate = validateDateTime();
             if (!validDate) {
-                if (!fpDate || !fpTime || !fpDate.selectedDates[0] || !fpTime.selectedDates[0]) {
+                if (!selectedDate) {
                     showError("Wybierz datę i godzinę!");
                 }
                 return;
@@ -654,6 +785,7 @@ function setupScheduleLogic() {
         };
     }
 }
+
 
 
 async function loadScheduled() {
@@ -694,6 +826,30 @@ async function loadScheduled() {
     } catch (e) {
         console.error(e);
         tbody.innerHTML = '<tr><td colspan="5" style="color:red">Błąd ładowania.</td></tr>';
+    }
+}
+
+// Update scheduled messages count badge in navigation
+async function updateScheduledBadge() {
+    const badge = document.getElementById("scheduled-count-badge");
+    if (!badge) return;
+
+    try {
+        const res = await fetch(`${API_URL}/scheduled`);
+        const campaigns = await res.json();
+
+        // Count only pending (not cancelled) scheduled campaigns
+        const pendingCount = campaigns.filter(c => c.status !== 'cancelled').length;
+
+        if (pendingCount > 0) {
+            badge.textContent = pendingCount;
+            badge.classList.remove("hidden");
+        } else {
+            badge.classList.add("hidden");
+        }
+    } catch (e) {
+        console.error("Failed to update scheduled badge", e);
+        badge.classList.add("hidden");
     }
 }
 
@@ -909,6 +1065,7 @@ window.cancelCampaign = async (id) => {
             } else {
                 loadScheduled();
             }
+            updateScheduledBadge();
         } catch (e) {
             showToast("Błąd anulowania", "error");
         }
