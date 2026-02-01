@@ -633,8 +633,49 @@ function setupScheduleLogic() {
     }
 
     function updateTimeDisplay() {
-        if (hourEl) hourEl.textContent = String(selectedHour).padStart(2, '0');
-        if (minuteEl) minuteEl.textContent = String(selectedMinute).padStart(2, '0');
+        if (hourEl) hourEl.value = String(selectedHour).padStart(2, '0');
+        if (minuteEl) minuteEl.value = String(selectedMinute).padStart(2, '0');
+    }
+
+    function handleHourInput() {
+        let val = parseInt(hourEl.value, 10);
+        if (isNaN(val)) val = 0;
+        if (val < 0) val = 0;
+        if (val > 23) val = 23;
+        selectedHour = val;
+        updateTimeDisplay();
+        validateDateTime();
+    }
+
+    function handleMinuteInput() {
+        let val = parseInt(minuteEl.value, 10);
+        if (isNaN(val)) val = 0;
+        if (val < 0) val = 0;
+        if (val > 59) val = 59;
+        selectedMinute = val;
+        updateTimeDisplay();
+        validateDateTime();
+    }
+
+    // Add keyboard input handlers
+    if (hourEl) {
+        hourEl.addEventListener('blur', handleHourInput);
+        hourEl.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') {
+                handleHourInput();
+                hourEl.blur();
+            }
+        });
+    }
+
+    if (minuteEl) {
+        minuteEl.addEventListener('blur', handleMinuteInput);
+        minuteEl.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') {
+                handleMinuteInput();
+                minuteEl.blur();
+            }
+        });
     }
 
     function changeHour(delta) {
