@@ -60,6 +60,7 @@ document.addEventListener("DOMContentLoaded", () => {
     setupCCHistory();
     setupCampaignDetails();
     setupScheduleLogic();
+    setupInlineSchedule();  // NEW: Inline schedule panel
     updateScheduledBadge();
 
     // Init Modal references
@@ -345,49 +346,85 @@ function setupForms() {
         fileInput.value = "";
     });
 
-    async function handleFiles(files) {
-        const newFiles = [];
-        const filenames = [];
+    // Upload queue state
+    let uploadQueue = [];
+    let isUploading = false;
 
+    async function handleFiles(files) {
+        // Add files to queue with pending status
         Array.from(files).forEach(file => {
             const id = Date.now() + Math.random().toString(36).substring(7);
-            newFiles.push({
+            const fileItem = {
                 id,
                 file,
-                email: '', // Will be filled by API
-                status: 'pending',
-                progress: 0
-            });
-            filenames.push(file.name);
+                email: '',
+                status: 'queued',
+                progress: 0,
+                path: null,
+                sha256: null
+            };
+            selectedFiles.push(fileItem);
+            uploadQueue.push(fileItem);
         });
 
-        // Add files immediately with empty emails
-        selectedFiles.push(...newFiles);
         renderFileList();
-
-        // Fetch emails from backend
-        try {
-            const res = await fetch(`${API_URL}/parse-emails`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(filenames)
-            });
-
-            if (res.ok) {
-                const emailMap = await res.json();
-                // Update emails for newly added files
-                newFiles.forEach(f => {
-                    const suggestedEmail = emailMap[f.file.name];
-                    if (suggestedEmail) {
-                        f.email = suggestedEmail;
-                    }
-                });
-                renderFileList();
-            }
-        } catch (err) {
-            console.error('Failed to fetch emails from backend:', err);
-        }
+        processUploadQueue();
     }
+
+    async function processUploadQueue() {
+        if (isUploading || uploadQueue.length === 0) return;
+
+        isUploading = true;
+
+        while (uploadQueue.length > 0) {
+            const fileItem = uploadQueue.shift();
+
+            fileItem.status = 'uploading';
+            fileItem.progress = 10;
+            renderFileList();
+
+            try {
+                const formData = new FormData();
+                formData.append('file', fileItem.file);
+                formData.append('temp_id', fileItem.id);
+
+                fileItem.progress = 30;
+                renderFileList();
+
+                const res = await fetch(`${API_URL}/pre-upload`, {
+                    method: 'POST',
+                    body: formData
+                });
+
+                fileItem.progress = 70;
+                renderFileList();
+
+                if (res.ok) {
+                    const data = await res.json();
+                    fileItem.email = data.email;
+                    fileItem.path = data.path;
+                    fileItem.sha256 = data.sha256;
+                    fileItem.status = 'uploaded';
+                    fileItem.progress = 100;
+                } else {
+                    fileItem.status = 'error';
+                    fileItem.progress = 0;
+                }
+            } catch (err) {
+                console.error('Upload error:', err);
+                fileItem.status = 'error';
+                fileItem.progress = 0;
+            }
+
+            renderFileList();
+
+            // Small delay between uploads to avoid overwhelming the server
+            await new Promise(resolve => setTimeout(resolve, 100));
+        }
+
+        isUploading = false;
+    }
+
 
 
     window.removeFile = (id) => {
@@ -400,14 +437,106 @@ function setupForms() {
         if (f) f.email = newEmail;
     };
 
-    function renderFileList() {
+    // Cached delay data from backend
+    let cachedDelays = [];
+    let delayFetchTimeout = null;
+
+    // Fetch delays from backend with debouncing
+    async function fetchDelays() {
+        const sendMode = window.inlineSendMode || 'at_once';
+
+        // Clear validation state
+        const intervalFields = document.getElementById('interval-fields');
+        const durationFields = document.getElementById('duration-fields');
+        intervalFields?.classList.remove('invalid');
+        durationFields?.classList.remove('invalid');
+
+        if (sendMode === 'at_once' || selectedFiles.length <= 1) {
+            cachedDelays = [];
+            renderFileListWithDelays();
+            return;
+        }
+
+        const intervalMin = parseInt(document.getElementById('interval-minutes')?.value || 2);
+        const intervalVariance = parseInt(document.getElementById('interval-variance')?.value || 30);
+        const durationMin = parseInt(document.getElementById('duration-minutes')?.value || 40);
+        const durationVariance = parseInt(document.getElementById('duration-variance')?.value || 30);
+
+        try {
+            const params = new URLSearchParams({
+                file_count: selectedFiles.length,
+                send_mode: sendMode,
+                interval_minutes: intervalMin,
+                interval_variance_seconds: intervalVariance,
+                duration_minutes: durationMin,
+                duration_variance_seconds: durationVariance
+            });
+
+            const res = await fetch(`${API_URL}/calculate-delays?${params}`, { method: 'POST' });
+            if (res.ok) {
+                const data = await res.json();
+                cachedDelays = data.delays || [];
+
+                // Handle validation
+                if (!data.is_valid) {
+                    if (sendMode === 'interval') {
+                        intervalFields?.classList.add('invalid');
+                    } else if (sendMode === 'duration') {
+                        durationFields?.classList.add('invalid');
+                    }
+                }
+
+                renderFileListWithDelays();
+            }
+        } catch (err) {
+            console.error('Failed to fetch delays:', err);
+            cachedDelays = [];
+            renderFileListWithDelays();
+        }
+    }
+
+    // Debounced delay fetch
+    function requestDelayUpdate() {
+        if (delayFetchTimeout) clearTimeout(delayFetchTimeout);
+        delayFetchTimeout = setTimeout(fetchDelays, 150);
+    }
+
+    window.renderFileList = function () {
+        if (selectedFiles.length === 0) {
+            fileListContainer.innerHTML = "";
+            cachedDelays = [];
+            return;
+        }
+
+        // Render immediately with cached delays (for upload animation)
+        renderFileListWithDelays();
+
+        // Then request fresh delay calculation from backend
+        requestDelayUpdate();
+    }
+
+    function renderFileListWithDelays() {
         if (selectedFiles.length === 0) {
             fileListContainer.innerHTML = "";
             return;
         }
 
-        const rows = selectedFiles.map(f => `
-            <tr id="file-${f.id}" style="--progress: ${f.progress}%;">
+        const sendMode = window.inlineSendMode || 'at_once';
+        let html = '';
+
+        selectedFiles.forEach((f, idx) => {
+            // Add green tick for uploaded files
+            const tickIcon = f.status === 'uploaded'
+                ? '<span style="color: #10b981; margin-left: 0.5rem;">✓</span>'
+                : '';
+
+            // Show uploading indicator - only during upload, not after
+            const uploadingClass = f.status === 'uploading' ? 'uploading' : '';
+            const progressStyle = f.status === 'uploading' ? `--progress: ${f.progress}%` : '';
+
+            // File row
+            html += `
+            <tr id="file-${f.id}" class="${uploadingClass}" style="${progressStyle}">
                 <td class="col-name">
                     <div class="file-name-wrapper">
                         <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" viewBox="0 0 16 16" style="flex-shrink:0;">
@@ -415,6 +544,7 @@ function setupForms() {
                         </svg>
                         <span title="${f.file.name}">${f.file.name}</span>
                         <small class="text-muted">(${(f.file.size / 1024).toFixed(1)} KB)</small>
+                        ${tickIcon}
                     </div>
                 </td>
                 <td class="col-email">
@@ -427,17 +557,45 @@ function setupForms() {
                         </svg>
                     </button>
                 </td>
-            </tr>
-        `).join("");
+            </tr>`;
+
+            // Add delay separator row AFTER this file (except for the last one)
+            if (sendMode !== 'at_once' && idx < selectedFiles.length - 1) {
+                const nextIdx = idx + 1;
+                const delayInfo = cachedDelays[nextIdx] || {};
+                const waitSeconds = delayInfo.wait_from_previous || 0;
+                const waitMin = Math.floor(waitSeconds / 60);
+                const waitSec = waitSeconds % 60;
+                const delayDisplay = `${waitMin}:${String(waitSec).padStart(2, '0')}`;
+
+                html += `
+                <tr class="delay-separator-row">
+                    <td colspan="3" class="delay-separator-cell">
+                        <div class="delay-content">
+                            <span class="delay-icon">⏱</span>
+                            <span class="delay-label">Czekaj</span>
+                            <span class="delay-time">${delayDisplay}</span>
+                            <span class="delay-unit">(min:sek)</span>
+                        </div>
+                    </td>
+                </tr>`;
+            }
+        });
 
         fileListContainer.innerHTML = `
             <table class="file-list-table">
                 <tbody>
-                    ${rows}
+                    ${html}
                 </tbody>
             </table>
         `;
     }
+
+    // Update custom delay for a file
+    window.updateFileDelay = (id, delay) => {
+        const f = selectedFiles.find(f => f.id === id);
+        if (f) f.customDelay = parseInt(delay) || 0;
+    };
 
     window.submitCampaign = async (scheduledFor = null) => {
         const subject = document.querySelector('input[name="subject"]').value;
@@ -494,6 +652,95 @@ function setupForms() {
                 switchView("scheduled");
                 updateScheduledBadge();
             } else {
+                switchView("campaignDetails");
+                loadCampaignDetails(data.campaign_id);
+            }
+
+            selectedFiles = [];
+            renderFileList();
+            document.querySelector('input[name="subject"]').value = "";
+            document.querySelector('input[name="cc_emails"]').value = "";
+            quill.setContents([]);
+        } catch (err) {
+            console.error(err);
+            showToast("Błąd podczas wysyłania: " + err.message, "error");
+        }
+    };
+
+    // New function for inline schedule panel with mode parameters
+    window.submitCampaignWithParams = async (params) => {
+        const subject = document.querySelector('input[name="subject"]').value;
+        const ccEmails = document.querySelector('input[name="cc_emails"]').value;
+        const body = quill.root.innerHTML;
+
+        if (!subject || quill.getText().trim().length === 0) {
+            showToast("Uzupełnij temat i treść.", "warning");
+            return;
+        }
+
+        if (selectedFiles.length === 0) {
+            showToast("Dodaj przynajmniej jeden plik.", "warning");
+            return;
+        }
+
+        const formData = new FormData();
+        formData.append("subject", subject);
+        formData.append("cc_emails", ccEmails);
+        formData.append("body", body);
+
+        // Schedule params
+        if (params.scheduledFor) {
+            formData.append("scheduled_for", params.scheduledFor);
+        }
+
+        // Send mode params
+        formData.append("send_mode", params.sendMode || 'at_once');
+
+        if (params.intervalMinutes !== null) {
+            formData.append("interval_minutes", params.intervalMinutes);
+        }
+        if (params.intervalVarianceSeconds !== null) {
+            formData.append("interval_variance_seconds", params.intervalVarianceSeconds);
+        }
+        if (params.durationMinutes !== null) {
+            formData.append("duration_minutes", params.durationMinutes);
+        }
+        if (params.durationVarianceMinutes !== null) {
+            formData.append("duration_variance_minutes", params.durationVarianceMinutes);
+        }
+
+        const fileEmails = {};
+        selectedFiles.forEach(f => {
+            formData.append("files", f.file);
+            fileEmails[f.file.name] = f.email;
+            updateFileStatus(f.id, "uploading", 10);
+        });
+
+        formData.append("file_emails", JSON.stringify(fileEmails));
+
+        try {
+            selectedFiles.forEach(f => updateFileStatus(f.id, "uploading", 50));
+
+            const res = await fetch(`${API_URL}/batches`, {
+                method: "POST",
+                body: formData
+            });
+
+            if (!res.ok) {
+                const errData = await res.json().catch(() => ({}));
+                throw new Error(errData.detail || "Server error");
+            }
+
+            const data = await res.json();
+
+            if (ccEmails) saveCCHistory(ccEmails);
+
+            if (data.status === 'scheduled') {
+                showToast("Wiadomość została zaplanowana!", "success");
+                switchView("scheduled");
+                updateScheduledBadge();
+            } else {
+                showToast("Wiadomości są wysyłane!", "success");
                 switchView("campaignDetails");
                 loadCampaignDetails(data.campaign_id);
             }
@@ -841,6 +1088,336 @@ function setupScheduleLogic() {
     }
 }
 
+// Inline Schedule Panel for New Campaign
+function setupInlineSchedule() {
+    // State
+    let inlineMonth = new Date().getMonth();
+    let inlineYear = new Date().getFullYear();
+    let inlineSelectedDate = null;  // null = "now" mode
+    let inlineHour = new Date().getHours();
+    let inlineMinute = 0;
+    let isNowMode = true;
+    let sendMode = 'at_once';  // 'at_once' | 'interval' | 'duration'
+
+    // DOM Elements
+    const monthYearEl = document.getElementById("inline-dp-month-year");
+    const daysGrid = document.getElementById("inline-dp-days-grid");
+    const prevMonthBtn = document.getElementById("inline-dp-prev-month");
+    const nextMonthBtn = document.getElementById("inline-dp-next-month");
+    const hourEl = document.getElementById("inline-tp-hour");
+    const minuteEl = document.getElementById("inline-tp-minute");
+    const hourUpBtn = document.getElementById("inline-tp-hour-up");
+    const hourDownBtn = document.getElementById("inline-tp-hour-down");
+    const minuteUpBtn = document.getElementById("inline-tp-minute-up");
+    const minuteDownBtn = document.getElementById("inline-tp-minute-down");
+    const nowBtn = document.getElementById("btn-now");
+    const sendBtn = document.getElementById("btn-send-campaign");
+    const modeTiles = document.querySelectorAll(".schedule-mode-tile");
+    const intervalFields = document.getElementById("interval-fields");
+    const durationFields = document.getElementById("duration-fields");
+
+    if (!monthYearEl || !daysGrid) return;
+
+    const MONTHS_PL = [
+        'Styczeń', 'Luty', 'Marzec', 'Kwiecień', 'Maj', 'Czerwiec',
+        'Lipiec', 'Sierpień', 'Wrzesień', 'Październik', 'Listopad', 'Grudzień'
+    ];
+
+    function renderCalendar() {
+        monthYearEl.textContent = `${MONTHS_PL[inlineMonth]} ${inlineYear}`;
+        daysGrid.innerHTML = '';
+
+        const firstDay = new Date(inlineYear, inlineMonth, 1);
+        let startDay = firstDay.getDay() - 1;
+        if (startDay < 0) startDay = 6;
+
+        const daysInMonth = new Date(inlineYear, inlineMonth + 1, 0).getDate();
+        const daysInPrevMonth = new Date(inlineYear, inlineMonth, 0).getDate();
+
+        const today = new Date();
+        today.setHours(0, 0, 0, 0);
+
+        // Previous month days
+        for (let i = startDay - 1; i >= 0; i--) {
+            const day = daysInPrevMonth - i;
+            const btn = createDayButton(day, true, true);
+            daysGrid.appendChild(btn);
+        }
+
+        // Current month days
+        for (let i = 1; i <= daysInMonth; i++) {
+            const date = new Date(inlineYear, inlineMonth, i);
+            date.setHours(0, 0, 0, 0);
+            const isPast = date < today;
+            const isToday = date.getTime() === today.getTime();
+            const isSelected = inlineSelectedDate &&
+                date.getDate() === inlineSelectedDate.getDate() &&
+                date.getMonth() === inlineSelectedDate.getMonth() &&
+                date.getFullYear() === inlineSelectedDate.getFullYear();
+
+            const btn = createDayButton(i, false, isPast, isToday, isSelected, date);
+            daysGrid.appendChild(btn);
+        }
+
+        // Next month days
+        const totalCells = daysGrid.children.length;
+        const remaining = (7 - (totalCells % 7)) % 7;
+        for (let i = 1; i <= remaining; i++) {
+            const btn = createDayButton(i, true, true);
+            daysGrid.appendChild(btn);
+        }
+    }
+
+    function createDayButton(day, isOtherMonth, isDisabled, isToday = false, isSelected = false, date = null) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'datepicker-day';
+        btn.textContent = day;
+
+        if (isOtherMonth) btn.classList.add('other-month');
+        if (isDisabled) btn.classList.add('disabled');
+        if (isToday && !isSelected) btn.classList.add('today');
+        if (isSelected) btn.classList.add('selected');
+
+        if (!isDisabled && !isOtherMonth && date) {
+            btn.addEventListener('click', () => {
+                inlineSelectedDate = date;
+                isNowMode = false;
+                updateNowButton();
+                updateSendButton();
+                renderCalendar();
+            });
+        }
+
+        return btn;
+    }
+
+    function updateTimeDisplay() {
+        if (hourEl) hourEl.value = String(inlineHour).padStart(2, '0');
+        if (minuteEl) minuteEl.value = String(inlineMinute).padStart(2, '0');
+    }
+
+    function changeHour(delta) {
+        inlineHour = (inlineHour + delta + 24) % 24;
+        updateTimeDisplay();
+        if (isNowMode) {
+            isNowMode = false;
+            updateNowButton();
+            updateSendButton();
+        }
+    }
+
+    function changeMinute(delta) {
+        inlineMinute = (inlineMinute + delta + 60) % 60;
+        updateTimeDisplay();
+        if (isNowMode) {
+            isNowMode = false;
+            updateNowButton();
+            updateSendButton();
+        }
+    }
+
+    function handleHourInput() {
+        let val = parseInt(hourEl.value, 10);
+        if (isNaN(val)) val = 0;
+        if (val < 0) val = 0;
+        if (val > 23) val = 23;
+        inlineHour = val;
+        updateTimeDisplay();
+        isNowMode = false;
+        updateNowButton();
+        updateSendButton();
+    }
+
+    function handleMinuteInput() {
+        let val = parseInt(minuteEl.value, 10);
+        if (isNaN(val)) val = 0;
+        if (val < 0) val = 0;
+        if (val > 59) val = 59;
+        inlineMinute = val;
+        updateTimeDisplay();
+        isNowMode = false;
+        updateNowButton();
+        updateSendButton();
+    }
+
+    function setNowMode() {
+        const now = new Date();
+        inlineSelectedDate = null;
+        inlineMonth = now.getMonth();
+        inlineYear = now.getFullYear();
+        inlineHour = now.getHours();
+        inlineMinute = now.getMinutes();
+        isNowMode = true;
+        updateNowButton();
+        updateSendButton();
+        updateTimeDisplay();
+        renderCalendar();
+    }
+
+    function updateNowButton() {
+        if (nowBtn) {
+            if (isNowMode) {
+                nowBtn.classList.add('active');
+            } else {
+                nowBtn.classList.remove('active');
+            }
+        }
+    }
+
+    function updateSendButton() {
+        if (!sendBtn) return;
+
+        if (isNowMode) {
+            sendBtn.textContent = 'Wyślij wiadomości';
+            sendBtn.className = 'btn btn-send-now';
+        } else {
+            sendBtn.textContent = 'Zaplanuj wiadomości';
+            sendBtn.className = 'btn btn-schedule';
+        }
+    }
+
+    function setMode(mode) {
+        sendMode = mode;
+        window.inlineSendMode = mode;  // Expose globally for file list
+
+        modeTiles.forEach(tile => {
+            if (tile.dataset.mode === mode) {
+                tile.classList.add('active');
+            } else {
+                tile.classList.remove('active');
+            }
+        });
+
+        // Show/hide interval fields
+        if (intervalFields) intervalFields.classList.add('hidden');
+        if (durationFields) durationFields.classList.add('hidden');
+
+        if (mode === 'interval' && intervalFields) {
+            intervalFields.classList.remove('hidden');
+        } else if (mode === 'duration' && durationFields) {
+            durationFields.classList.remove('hidden');
+        }
+
+        // Re-render file list to show/hide time column
+        if (typeof renderFileList === 'function') {
+            renderFileList();
+        }
+    }
+
+    function getScheduleParams() {
+        let scheduledFor = null;
+
+        if (!isNowMode && inlineSelectedDate) {
+            const dt = new Date(inlineSelectedDate);
+            dt.setHours(inlineHour);
+            dt.setMinutes(inlineMinute);
+            dt.setSeconds(0);
+            dt.setMilliseconds(0);
+            scheduledFor = dt.toISOString();
+        }
+
+        const params = {
+            scheduledFor,
+            sendMode,
+            intervalMinutes: null,
+            intervalVarianceSeconds: null,
+            durationMinutes: null,
+            durationVarianceMinutes: null
+        };
+
+        if (sendMode === 'interval') {
+            params.intervalMinutes = parseInt(document.getElementById('interval-minutes')?.value || '2', 10);
+            params.intervalVarianceSeconds = parseInt(document.getElementById('interval-variance')?.value || '30', 10);
+        } else if (sendMode === 'duration') {
+            params.durationMinutes = parseInt(document.getElementById('duration-minutes')?.value || '40', 10);
+            params.durationVarianceMinutes = parseInt(document.getElementById('duration-variance')?.value || '2', 10);
+        }
+
+        return params;
+    }
+
+    // Event listeners
+    if (prevMonthBtn) {
+        prevMonthBtn.addEventListener('click', () => {
+            inlineMonth--;
+            if (inlineMonth < 0) {
+                inlineMonth = 11;
+                inlineYear--;
+            }
+            renderCalendar();
+        });
+    }
+
+    if (nextMonthBtn) {
+        nextMonthBtn.addEventListener('click', () => {
+            inlineMonth++;
+            if (inlineMonth > 11) {
+                inlineMonth = 0;
+                inlineYear++;
+            }
+            renderCalendar();
+        });
+    }
+
+    if (hourUpBtn) hourUpBtn.addEventListener('click', () => changeHour(1));
+    if (hourDownBtn) hourDownBtn.addEventListener('click', () => changeHour(-1));
+    if (minuteUpBtn) minuteUpBtn.addEventListener('click', () => changeMinute(5));
+    if (minuteDownBtn) minuteDownBtn.addEventListener('click', () => changeMinute(-5));
+
+    if (hourEl) {
+        hourEl.addEventListener('blur', handleHourInput);
+        hourEl.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') { handleHourInput(); hourEl.blur(); }
+        });
+    }
+
+    if (minuteEl) {
+        minuteEl.addEventListener('blur', handleMinuteInput);
+        minuteEl.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') { handleMinuteInput(); minuteEl.blur(); }
+        });
+    }
+
+    if (nowBtn) {
+        nowBtn.addEventListener('click', setNowMode);
+    }
+
+    modeTiles.forEach(tile => {
+        tile.addEventListener('click', () => {
+            setMode(tile.dataset.mode);
+        });
+    });
+
+    // Re-render file list when interval/duration values change
+    const intervalInputs = [
+        document.getElementById('interval-minutes'),
+        document.getElementById('interval-variance'),
+        document.getElementById('duration-minutes'),
+        document.getElementById('duration-variance')
+    ];
+
+    intervalInputs.forEach(input => {
+        if (input) {
+            input.addEventListener('input', () => {
+                if (typeof window.renderFileList === 'function') window.renderFileList();
+            });
+        }
+    });
+
+    if (sendBtn) {
+        sendBtn.addEventListener('click', () => {
+            const params = getScheduleParams();
+            window.submitCampaignWithParams(params);
+        });
+    }
+
+    // Initialize
+    setNowMode();
+    setMode('at_once');
+    renderCalendar();
+}
+
 
 
 async function loadScheduled() {
@@ -990,11 +1567,80 @@ async function loadScheduledDetails(id) {
         const dt = new Date(c.scheduled_for);
         timeDisplay.innerText = `Wysyłka: ${dt.toLocaleString([], { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })}`;
 
-        // Render Jobs
+        // Setup Send Mode UI
+        const currentMode = c.send_mode || 'at_once';
+        const detailModeTiles = document.querySelectorAll('#detail-mode-tiles .schedule-mode-tile');
+        const detailIntervalFields = document.getElementById('detail-interval-fields');
+        const detailDurationFields = document.getElementById('detail-duration-fields');
+        const detailTimeEstimate = document.getElementById('detail-time-estimate-value');
+
+        let detailSendMode = currentMode;
+
+        function updateDetailModeUI(mode) {
+            detailSendMode = mode;
+            detailModeTiles.forEach(tile => {
+                tile.classList.toggle('active', tile.dataset.mode === mode);
+            });
+            detailIntervalFields.classList.toggle('hidden', mode !== 'interval');
+            detailDurationFields.classList.toggle('hidden', mode !== 'duration');
+            updateTimeEstimate();
+        }
+
+        function updateTimeEstimate() {
+            const jobCount = data.jobs.filter(j => j.status !== 'cancelled').length;
+            let estimate = '';
+
+            if (detailSendMode === 'at_once') {
+                // Assume ~3 seconds per email
+                const totalSec = jobCount * 3;
+                estimate = `~${Math.ceil(totalSec / 60)} min (${jobCount} wiad.)`;
+            } else if (detailSendMode === 'interval') {
+                const intervalMin = parseInt(document.getElementById('detail-interval-minutes')?.value || c.interval_minutes || 2);
+                const totalMin = (jobCount - 1) * intervalMin;
+                estimate = `~${totalMin} min`;
+            } else if (detailSendMode === 'duration') {
+                const durationMin = parseInt(document.getElementById('detail-duration-minutes')?.value || c.duration_minutes || 40);
+                estimate = `~${durationMin} min`;
+            }
+
+            if (detailTimeEstimate) detailTimeEstimate.textContent = estimate;
+        }
+
+        // Set initial values
+        if (c.interval_minutes) document.getElementById('detail-interval-minutes').value = c.interval_minutes;
+        if (c.interval_variance_seconds) document.getElementById('detail-interval-variance').value = c.interval_variance_seconds;
+        if (c.duration_minutes) document.getElementById('detail-duration-minutes').value = c.duration_minutes;
+        if (c.duration_variance_minutes) document.getElementById('detail-duration-variance').value = c.duration_variance_minutes;
+
+        updateDetailModeUI(currentMode);
+
+        // Event listeners for mode tiles
+        detailModeTiles.forEach(tile => {
+            tile.onclick = () => updateDetailModeUI(tile.dataset.mode);
+        });
+
+        // Update estimate on input changes
+        ['detail-interval-minutes', 'detail-duration-minutes'].forEach(id => {
+            const el = document.getElementById(id);
+            if (el) el.oninput = updateTimeEstimate;
+        });
+
+        // Render Jobs with scheduled send times
         const tbody = document.querySelector("#scheduled-jobs-table tbody");
-        tbody.innerHTML = data.jobs.map(j => {
+        tbody.innerHTML = data.jobs.map((j, idx) => {
             const isCancelled = j.status === 'cancelled';
             const style = isCancelled ? 'text-decoration: line-through; opacity: 0.5;' : '';
+
+            // Calculate delay display
+            let delayText = '-';
+            if (currentMode !== 'at_once' && j.scheduled_send_at) {
+                const sendAt = new Date(j.scheduled_send_at);
+                const diff = Math.max(0, Math.round((sendAt - dt) / 1000 / 60));
+                delayText = diff === 0 ? 'natychmiast' : `+${diff} min`;
+            } else if (currentMode === 'at_once') {
+                delayText = 'natychmiast';
+            }
+
             return `
              <tr style="${style}">
                  <td>
@@ -1004,6 +1650,7 @@ async function loadScheduledDetails(id) {
                         ${isCancelled ? 'disabled' : ''}>
                  </td>
                  <td>${j.file_path.split('/').pop()}</td>
+                 <td style="color: var(--text-muted); font-size: 0.85rem;">${delayText}</td>
                  <td>
                      ${!isCancelled ? `<button class="btn-icon-remove" onclick="deleteJob(${j.id})">&times;</button>` : ''}
                  </td>
@@ -1028,17 +1675,76 @@ async function loadScheduledDetails(id) {
             formData.append("body", body);
             formData.append("cc_emails", cc);
 
+            // Send mode params
+            formData.append("send_mode", detailSendMode);
+            if (detailSendMode === 'interval') {
+                formData.append("interval_minutes", document.getElementById('detail-interval-minutes').value);
+                formData.append("interval_variance_seconds", document.getElementById('detail-interval-variance').value);
+            } else if (detailSendMode === 'duration') {
+                formData.append("duration_minutes", document.getElementById('detail-duration-minutes').value);
+                formData.append("duration_variance_seconds", document.getElementById('detail-duration-variance').value);
+            }
+
             try {
                 const r = await fetch(`${API_URL}/campaigns/${id}`, {
                     method: 'PUT',
                     body: formData
                 });
-                if (r.ok) showToast("Zapisano zmiany!", "success");
+                if (r.ok) {
+                    showToast("Zapisano zmiany!", "success");
+                    exitEditMode();
+                    loadScheduledDetails(id);  // Reload to show updated data
+                }
                 else showToast("Błąd zapisu", "error");
             } catch (e) {
                 showToast("Błąd: " + e, "error");
             }
         };
+
+        // Edit Mode Functions
+        const container = document.getElementById('scheduled-details-container');
+        const subjectInput = document.getElementById('edit-subject');
+        const ccInput = document.getElementById('edit-cc');
+        const addFilesBtn = document.querySelector('.add-files-btn');
+        const actionsCol = document.querySelector('#scheduled-jobs-table .actions-col');
+
+        function enterEditMode() {
+            container.classList.add('edit-mode');
+            subjectInput.removeAttribute('readonly');
+            ccInput.removeAttribute('readonly');
+            if (addFilesBtn) addFilesBtn.classList.remove('hidden');
+            if (actionsCol) actionsCol.classList.remove('hidden');
+            // Enable Quill editor
+            if (window.quillEdit) window.quillEdit.enable(true);
+        }
+
+        function exitEditMode() {
+            container.classList.remove('edit-mode');
+            subjectInput.setAttribute('readonly', true);
+            ccInput.setAttribute('readonly', true);
+            if (addFilesBtn) addFilesBtn.classList.add('hidden');
+            if (actionsCol) actionsCol.classList.add('hidden');
+            // Disable Quill editor
+            if (window.quillEdit) window.quillEdit.enable(false);
+        }
+
+        // Edit button handler
+        const btnEdit = document.getElementById('btn-edit-scheduled');
+        if (btnEdit) {
+            btnEdit.onclick = () => enterEditMode();
+        }
+
+        // Cancel edit button handler
+        const btnCancelEdit = document.getElementById('btn-cancel-edit');
+        if (btnCancelEdit) {
+            btnCancelEdit.onclick = () => {
+                exitEditMode();
+                loadScheduledDetails(id);  // Reload to restore original data
+            };
+        }
+
+        // Start in view mode (not edit mode)
+        exitEditMode();
 
         const addFilesInput = document.getElementById("add-files-input");
         addFilesInput.onchange = (e) => {

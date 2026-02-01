@@ -138,6 +138,14 @@ def check_schema():
         with engine.begin() as conn:
             conn.execute(text("ALTER TABLE campaign ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'sending'"))
             conn.execute(text("ALTER TABLE campaign ADD COLUMN IF NOT EXISTS scheduled_for TIMESTAMP"))
+            # New columns for send mode and intervals
+            conn.execute(text("ALTER TABLE campaign ADD COLUMN IF NOT EXISTS send_mode TEXT DEFAULT 'at_once'"))
+            conn.execute(text("ALTER TABLE campaign ADD COLUMN IF NOT EXISTS interval_minutes INT"))
+            conn.execute(text("ALTER TABLE campaign ADD COLUMN IF NOT EXISTS interval_variance_seconds INT"))
+            conn.execute(text("ALTER TABLE campaign ADD COLUMN IF NOT EXISTS duration_minutes INT"))
+            conn.execute(text("ALTER TABLE campaign ADD COLUMN IF NOT EXISTS duration_variance_minutes INT"))
+            # Column for individual job send times
+            conn.execute(text("ALTER TABLE email_job ADD COLUMN IF NOT EXISTS scheduled_send_at TIMESTAMP"))
     except Exception as e:
         print(f"Schema update error (ignored if matches): {e}")
 
@@ -217,13 +225,24 @@ def get_history(email: str):
 @app.get("/api/batches/{campaign_id}")
 def get_campaign(campaign_id: int):
     with engine.begin() as conn:
-        c = conn.execute(text("SELECT id, subject, body, cc_emails, created_at, scheduled_for, status FROM campaign WHERE id=:id"), {"id": campaign_id}).fetchone()
+        c = conn.execute(text("""
+            SELECT id, subject, body, cc_emails, created_at, scheduled_for, status,
+                   send_mode, interval_minutes, interval_variance_seconds,
+                   duration_minutes, duration_variance_minutes
+            FROM campaign WHERE id=:id
+        """), {"id": campaign_id}).fetchone()
         if not c:
             raise HTTPException(404, "Nie znaleziono kampanii")
         jobs = conn.execute(text("""
-          SELECT id, to_email, file_path, status, attempts, last_error, sent_at
+          SELECT id, to_email, file_path, status, attempts, last_error, sent_at, scheduled_send_at
           FROM email_job WHERE campaign_id=:id ORDER BY id
         """), {"id": campaign_id}).mappings().all()
+        
+        jobs_list = []
+        for j in jobs:
+            job_dict = dict(j)
+            job_dict['scheduled_send_at'] = ensure_utc(job_dict.get('scheduled_send_at'))
+            jobs_list.append(job_dict)
         
         return {
             "campaign": {
@@ -233,9 +252,14 @@ def get_campaign(campaign_id: int):
                 "cc_emails": c.cc_emails, 
                 "status": c.status,
                 "created_at": ensure_utc(c.created_at),
-                "scheduled_for": ensure_utc(c.scheduled_for)
+                "scheduled_for": ensure_utc(c.scheduled_for),
+                "send_mode": c.send_mode or "at_once",
+                "interval_minutes": c.interval_minutes,
+                "interval_variance_seconds": c.interval_variance_seconds,
+                "duration_minutes": c.duration_minutes,
+                "duration_variance_minutes": c.duration_variance_minutes
             },
-            "jobs": list(jobs)
+            "jobs": jobs_list
         }
 
 @app.get("/api/scheduled")
@@ -262,32 +286,90 @@ def list_scheduled():
 
 def schedule_loop():
     print("Scheduler thread started...")
+    import random
+    
     while True:
         try:
             with engine.begin() as conn:
-                # Find campaigns that are 'scheduled' and scheduled_for <= NOW()
-                # Use UTC now because scheduled_for is stored as naive UTC
                 now = datetime.now(timezone.utc).replace(tzinfo=None)
                 
+                # Find campaigns that are 'scheduled' and scheduled_for <= NOW()
                 rows = conn.execute(text("""
-                    SELECT id FROM campaign 
+                    SELECT id, send_mode, interval_minutes, interval_variance_seconds,
+                           duration_minutes, duration_variance_minutes
+                    FROM campaign 
                     WHERE status = 'scheduled' AND scheduled_for <= :now
                 """), {"now": now}).fetchall()
                 
                 for row in rows:
                     campaign_id = row.id
-                    print(f"Executing scheduled campaign {campaign_id}...")
+                    send_mode = row.send_mode or 'at_once'
+                    print(f"Executing scheduled campaign {campaign_id} with mode {send_mode}...")
                     
                     conn.execute(text("UPDATE campaign SET status='sending' WHERE id=:id"), {"id": campaign_id})
                     
-                    jobs = conn.execute(text("SELECT id FROM email_job WHERE campaign_id=:id"), {"id": campaign_id}).fetchall()
-                    for job in jobs:
-                        q.enqueue("worker.send_email_job", job.id)
+                    jobs = conn.execute(text("""
+                        SELECT id FROM email_job 
+                        WHERE campaign_id=:id AND status='pending'
+                        ORDER BY id
+                    """), {"id": campaign_id}).fetchall()
+                    
+                    if send_mode == 'at_once':
+                        # Enqueue all jobs immediately
+                        for job in jobs:
+                            q.enqueue("worker.send_email_job", job.id)
+                    
+                    elif send_mode == 'interval':
+                        # Send with fixed intervals with variance
+                        interval_min = row.interval_minutes or 2
+                        variance_sec = row.interval_variance_seconds or 30
+                        
+                        for i, job in enumerate(jobs):
+                            delay_seconds = i * interval_min * 60
+                            # Add random variance
+                            delay_seconds += random.randint(-variance_sec, variance_sec)
+                            if delay_seconds < 0:
+                                delay_seconds = 0
+                            
+                            # Store estimated send time and enqueue with delay
+                            send_at = now + timedelta(seconds=delay_seconds)
+                            conn.execute(text("""
+                                UPDATE email_job SET scheduled_send_at=:sat WHERE id=:id
+                            """), {"sat": send_at, "id": job.id})
+                            
+                            q.enqueue_in(timedelta(seconds=delay_seconds), "worker.send_email_job", job.id)
+                    
+                    elif send_mode == 'duration':
+                        # Spread evenly over duration with variance
+                        duration_min = row.duration_minutes or 40
+                        variance_min = row.duration_variance_minutes or 2
+                        total_duration_sec = duration_min * 60
+                        
+                        if len(jobs) > 1:
+                            base_interval = total_duration_sec / (len(jobs) - 1)
+                        else:
+                            base_interval = 0
+                        
+                        for i, job in enumerate(jobs):
+                            delay_seconds = int(i * base_interval)
+                            # Add random variance
+                            variance_sec = variance_min * 60
+                            delay_seconds += random.randint(-variance_sec, variance_sec)
+                            if delay_seconds < 0:
+                                delay_seconds = 0
+                            
+                            send_at = now + timedelta(seconds=delay_seconds)
+                            conn.execute(text("""
+                                UPDATE email_job SET scheduled_send_at=:sat WHERE id=:id
+                            """), {"sat": send_at, "id": job.id})
+                            
+                            q.enqueue_in(timedelta(seconds=delay_seconds), "worker.send_email_job", job.id)
                         
             time.sleep(60)
         except Exception as e:
             print(f"Scheduler error: {e}")
             time.sleep(60)
+
 
 @app.put("/api/jobs/{id}")
 def update_email_job(id: int, to_email: str = Form(None)):
@@ -402,6 +484,132 @@ def parse_emails(filenames: List[str]):
             result[name] = ""
     return result
 
+# Pre-upload files endpoint - uploads before campaign creation
+@app.post("/api/pre-upload")
+async def pre_upload_file(
+    file: UploadFile = File(...),
+    temp_id: str = Form(...)
+):
+    """Upload a single file to temp storage before campaign creation"""
+    import uuid
+    
+    temp_dir = os.path.join(UPLOAD_DIR, "temp")
+    os.makedirs(temp_dir, exist_ok=True)
+    
+    # Generate unique storage path based on temp_id
+    ext = os.path.splitext(file.filename)[1]
+    storage_name = f"{temp_id}{ext}"
+    save_path = os.path.join(temp_dir, storage_name)
+    
+    # Read file content and save
+    content = await file.read()
+    with open(save_path, "wb") as f:
+        f.write(content)
+    
+    # Calculate SHA256 for deduplication
+    import hashlib
+    file_sha = hashlib.sha256(content).hexdigest()
+    
+    # Parse email from filename
+    try:
+        local_part = parse_filename_to_email_local_part(file.filename)
+        email = f"{local_part}@{DOMAIN}"
+    except ValueError:
+        email = ""
+    
+    return {
+        "temp_id": temp_id,
+        "filename": file.filename,
+        "size": len(content),
+        "sha256": file_sha,
+        "email": email,
+        "path": save_path
+    }
+
+# Calculate delay times for files with variance
+@app.post("/api/calculate-delays")
+def calculate_delays(
+    file_count: int,
+    send_mode: str,
+    interval_minutes: int = 2,
+    interval_variance_seconds: int = 30,
+    duration_minutes: int = 40,
+    duration_variance_seconds: int = 30
+):
+    """Calculate delay times with variance for each file"""
+    import random
+    
+    delays = []
+    is_valid = True
+    validation_error = None
+    
+    if send_mode == 'at_once' or file_count <= 1:
+        # All at once - no delays
+        delays = [0] * file_count
+    elif send_mode == 'interval':
+        # Fixed interval with variance
+        base_seconds = interval_minutes * 60
+        
+        # Validate: variance cannot be larger than interval
+        if interval_variance_seconds >= base_seconds:
+            is_valid = False
+            validation_error = "Wariancja jest za duża dla wybranego interwału"
+        
+        cumulative_seconds = 0
+        for i in range(file_count):
+            if i == 0:
+                delays.append(0)
+            else:
+                # Add variance
+                variance = random.randint(-interval_variance_seconds, interval_variance_seconds)
+                actual_seconds = max(10, base_seconds + variance)  # At least 10 seconds
+                cumulative_seconds += actual_seconds
+                delays.append(cumulative_seconds)
+                
+    elif send_mode == 'duration':
+        # Spread over duration with variance
+        total_seconds = duration_minutes * 60
+        
+        if file_count > 1:
+            # Divide total time by number of intervals (file_count - 1)
+            base_interval = total_seconds / (file_count - 1)
+            
+            # Validate: variance per interval cannot be larger than base interval
+            if duration_variance_seconds >= base_interval:
+                is_valid = False
+                validation_error = "Wariancja jest za duża dla wybranego czasu"
+            
+            cumulative_seconds = 0
+            for i in range(file_count):
+                if i == 0:
+                    delays.append(0)
+                else:
+                    # Add variance to each interval
+                    variance = random.randint(-duration_variance_seconds, duration_variance_seconds)
+                    actual_interval = max(10, base_interval + variance)
+                    cumulative_seconds += actual_interval
+                    delays.append(int(cumulative_seconds))
+        else:
+            delays = [0]
+    
+    # Return formatted delays with validation info
+    result = []
+    for i, delay_seconds in enumerate(delays):
+        minutes = int(delay_seconds) // 60
+        seconds = int(delay_seconds) % 60
+        result.append({
+            "index": i,
+            "delay_seconds": int(delay_seconds),
+            "delay_formatted": f"{minutes}:{seconds:02d}" if i > 0 else "Start",
+            "wait_from_previous": int(delays[i] - delays[i-1]) if i > 0 else 0
+        })
+    
+    return {
+        "delays": result,
+        "is_valid": is_valid,
+        "validation_error": validation_error
+    }
+
 @app.get("/health")
 def health():
     return {"ok": True}
@@ -480,17 +688,22 @@ def delete_campaign(id: int):
     return {"ok": True}
 
 @app.put("/api/campaigns/{id}")
-def update_campaign(id: int, subject: str = Form(None), body: str = Form(None), cc_emails: str = Form(None)):
+def update_campaign(
+    id: int, 
+    subject: str = Form(None), 
+    body: str = Form(None), 
+    cc_emails: str = Form(None),
+    send_mode: str = Form(None),
+    interval_minutes: int = Form(None),
+    interval_variance_seconds: int = Form(None),
+    duration_minutes: int = Form(None),
+    duration_variance_minutes: int = Form(None)
+):
     with engine.begin() as conn:
         c = conn.execute(text("SELECT status FROM campaign WHERE id=:id"), {"id": id}).fetchone()
         if not c:
             raise HTTPException(404, "Kampania nie istnieje")
         
-        if c.status != 'scheduled':
-             # Allow editing only if scheduled? Or sending?
-             # User mainly wants to edit scheduled.
-             pass
-
         updates = []
         params = {"id": id}
         
@@ -505,6 +718,27 @@ def update_campaign(id: int, subject: str = Form(None), body: str = Form(None), 
         if cc_emails is not None:
             updates.append("cc_emails=:cc_emails")
             params["cc_emails"] = cc_emails
+        
+        # Send mode updates
+        if send_mode is not None:
+            updates.append("send_mode=:send_mode")
+            params["send_mode"] = send_mode
+            
+        if interval_minutes is not None:
+            updates.append("interval_minutes=:interval_minutes")
+            params["interval_minutes"] = interval_minutes
+            
+        if interval_variance_seconds is not None:
+            updates.append("interval_variance_seconds=:interval_variance_seconds")
+            params["interval_variance_seconds"] = interval_variance_seconds
+            
+        if duration_minutes is not None:
+            updates.append("duration_minutes=:duration_minutes")
+            params["duration_minutes"] = duration_minutes
+            
+        if duration_variance_minutes is not None:
+            updates.append("duration_variance_minutes=:duration_variance_minutes")
+            params["duration_variance_minutes"] = duration_variance_minutes
             
         if updates:
             sql = f"UPDATE campaign SET {', '.join(updates)} WHERE id=:id"
@@ -604,6 +838,11 @@ async def create_campaign(
     body: str = Form(...),
     cc_emails: Optional[str] = Form(None),
     scheduled_for: Optional[str] = Form(None),
+    send_mode: Optional[str] = Form("at_once"),  # 'at_once', 'interval', 'duration'
+    interval_minutes: Optional[int] = Form(None),
+    interval_variance_seconds: Optional[int] = Form(None),
+    duration_minutes: Optional[int] = Form(None),
+    duration_variance_minutes: Optional[int] = Form(None),
     files: List[UploadFile] = File(...),
     file_emails: Optional[str] = Form(None)  # JSON string: {"filename": "email"}
 ):
@@ -629,12 +868,20 @@ async def create_campaign(
 
     with engine.begin() as conn:
         campaign_id = conn.execute(
-            text("INSERT INTO campaign(subject, body, cc_emails, status, scheduled_for) VALUES(:s, :b, :cc, :st, :dt) RETURNING id"),
-            {"s": subject, "b": body, "cc": cc_emails, "st": status, "dt": scheduled_dt}
+            text("""INSERT INTO campaign(subject, body, cc_emails, status, scheduled_for, 
+                    send_mode, interval_minutes, interval_variance_seconds, 
+                    duration_minutes, duration_variance_minutes) 
+                    VALUES(:s, :b, :cc, :st, :dt, :sm, :im, :ivs, :dm, :dvm) RETURNING id"""),
+            {
+                "s": subject, "b": body, "cc": cc_emails, "st": status, "dt": scheduled_dt,
+                "sm": send_mode or "at_once", "im": interval_minutes, "ivs": interval_variance_seconds,
+                "dm": duration_minutes, "dvm": duration_variance_minutes
+            }
         ).scalar_one()
 
     campaign_dir = os.path.join(UPLOAD_DIR, str(campaign_id))
     os.makedirs(campaign_dir, exist_ok=True)
+
 
     created = 0
     skipped = 0
