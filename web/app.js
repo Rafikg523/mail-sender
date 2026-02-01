@@ -345,24 +345,51 @@ function setupForms() {
     function handleFiles(files) {
         Array.from(files).forEach(file => {
             const id = Date.now() + Math.random().toString(36).substring(7);
-            const nameStart = file.name.lastIndexOf(' ');
-            const surnameStart = file.name.lastIndexOf('_', nameStart);
+
+            // Format: nazwa_nazwisko imie.xlsx
+            // - ostatnia _ oddziela nazwę od nazwiska
+            // - spacja oddziela nazwisko od imienia
+            const baseName = file.name.replace(/\.[^/.]+$/, ""); // usuń rozszerzenie
+            const lastSpace = baseName.lastIndexOf(' ');
+            const lastUnderscore = baseName.lastIndexOf('_');
 
             let email = '';
 
-            if (nameStart > -1 && surnameStart > -1 && surnameStart < nameStart) {
-                const rawName = file.name.substring(nameStart + 1, file.name.lastIndexOf('.'));
-                const rawSurname = file.name.substring(surnameStart + 1, nameStart);
+            if (lastUnderscore > -1) {
+                // Mamy podłogę - spróbuj wyodrębnić nazwisko i imię
+                let rawSurname = '';
+                let rawName = '';
+
+                if (lastSpace > lastUnderscore) {
+                    // Format: xxx_nazwisko imie - spacja jest za podłogą
+                    rawSurname = baseName.substring(lastUnderscore + 1, lastSpace).trim();
+                    rawName = baseName.substring(lastSpace + 1).trim();
+                } else {
+                    // Format: xxx_nazwisko (bez imienia)
+                    rawSurname = baseName.substring(lastUnderscore + 1).trim();
+                    rawName = '';
+                }
 
                 const normalize = (str) => str.toLowerCase()
                     .replace(/ą/g, 'a').replace(/ć/g, 'c').replace(/ę/g, 'e')
                     .replace(/ł/g, 'l').replace(/ń/g, 'n').replace(/ó/g, 'o')
                     .replace(/ś/g, 's').replace(/ź/g, 'z').replace(/ż/g, 'z');
 
-                email = `${normalize(rawName)}.${normalize(rawSurname)}@${configuredDomain}`;
+                const normalizedName = normalize(rawName);
+                const normalizedSurname = normalize(rawSurname);
+
+                // Build email only from non-empty parts, without adding unnecessary dots
+                if (normalizedName && normalizedSurname) {
+                    email = `${normalizedName}.${normalizedSurname}@${configuredDomain}`;
+                } else if (normalizedName) {
+                    email = `${normalizedName}@${configuredDomain}`;
+                } else if (normalizedSurname) {
+                    email = `${normalizedSurname}@${configuredDomain}`;
+                } else {
+                    email = `${baseName}@${configuredDomain}`;
+                }
             } else {
-                const base = file.name.replace(/\.[^/.]+$/, "");
-                email = `${base}@${configuredDomain}`;
+                email = `${baseName}@${configuredDomain}`;
             }
 
             selectedFiles.push({

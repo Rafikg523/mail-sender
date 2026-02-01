@@ -321,25 +321,40 @@ def parse_filename_to_email_local_part(name: str) -> str:
     name = os.path.basename(name)
     base = name.rsplit(".", 1)[0]
     
-    # Try parsing: ..._Surname Name
-    # Find last space
-    last_space = base.rfind(' ')
-    if last_space != -1:
-        # Find underscore before that
-        last_underscore = base.rfind('_', 0, last_space)
-        if last_underscore != -1:
-             # Extract raw parts
-             raw_name = base[last_space+1:]
-             raw_surname = base[last_underscore+1:last_space]
-             
-             # Normalize and lower
-             safe_name = normalize_polish(raw_name).lower()
-             safe_surname = normalize_polish(raw_surname).lower()
-             
-             local_part = f"{safe_name}.{safe_surname}"
-             # Validate characters just in case
-             if re.fullmatch(r"[a-z0-9._+-]+", local_part):
-                 return local_part
+    # Format: nazwa_nazwisko imie.xlsx
+    # - ostatnia _ oddziela nazwę od nazwiska
+    # - spacja (jeśli jest za _) oddziela nazwisko od imienia
+    last_underscore = base.rfind('_')
+    
+    if last_underscore != -1:
+        last_space = base.rfind(' ')
+        
+        if last_space > last_underscore:
+            # Format: xxx_nazwisko imie - spacja jest za podłogą
+            raw_surname = base[last_underscore+1:last_space].strip()
+            raw_name = base[last_space+1:].strip()
+        else:
+            # Format: xxx_nazwisko (bez imienia)
+            raw_surname = base[last_underscore+1:].strip()
+            raw_name = ''
+        
+        # Normalize and lower
+        safe_name = normalize_polish(raw_name).lower().strip() if raw_name else ''
+        safe_surname = normalize_polish(raw_surname).lower().strip() if raw_surname else ''
+        
+        # Build local_part only from non-empty parts
+        if safe_name and safe_surname:
+            local_part = f"{safe_name}.{safe_surname}"
+        elif safe_name:
+            local_part = safe_name
+        elif safe_surname:
+            local_part = safe_surname
+        else:
+            local_part = None
+        
+        # Validate characters just in case
+        if local_part and re.fullmatch(r"[a-z0-9._+-]+", local_part):
+            return local_part
 
     # Fallback to old behavior
     if not re.fullmatch(r"[A-Za-z0-9._+-]{1,64}", base):
