@@ -975,6 +975,9 @@ async function internalLoadCampaignDetails(id) {
             } else if (j.status === 'sending') {
                 statusLabel = "Wysyłanie...";
                 badgeClass = "warning";
+            } else if (j.status === 'cancelled') {
+                statusLabel = "Anulowano";
+                badgeClass = "failed"; // or a dedicated class if preferred
             } else {
                 statusLabel = "Oczekuje";
                 badgeClass = "pending";
