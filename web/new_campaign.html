@@ -1,0 +1,269 @@
+<!doctype html>
+<html lang="pl">
+
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Mail Sender - Nowa Wiadomość</title>
+    <link rel="icon" href="logo.png">
+
+    <!-- Fonts -->
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+
+    <!-- Quill CSS -->
+    <link href="https://cdn.quilljs.com/1.3.6/quill.snow.css" rel="stylesheet">
+
+    <link rel="stylesheet" href="style.css">
+</head>
+
+<body>
+
+    <div class="app-container">
+        <!-- Sidebar Component -->
+        <app-sidebar active="newCampaign"></app-sidebar>
+
+        <!-- Main Content -->
+        <main class="main-content">
+            <div id="view-new-campaign">
+                <h1>Nowa wiadomość</h1>
+
+                <div class="campaign-layout">
+                    <!-- Left Column: Form -->
+                    <div class="campaign-form-column">
+                        <div class="card">
+                            <form id="form-campaign">
+
+                                <div class="form-group">
+                                    <label>Tytuł Wiadomości</label>
+                                    <input type="text" name="subject" required placeholder="Wpisz temat wiadomości...">
+                                </div>
+
+                                <div class="form-group">
+                                    <label>DW</label>
+                                    <input type="text" name="cc_emails" list="cc-history"
+                                        placeholder="Opcjonalnie: adresy oddzielone przecinkiem">
+                                    <datalist id="cc-history">
+                                        <!-- Populated by JS -->
+                                    </datalist>
+                                </div>
+
+                                <div class="form-group">
+                                    <label>Treść Wiadomości</label>
+                                    <div id="editor"></div>
+                                    <div class="flex mt-4" style="justify-content: flex-end; gap: 10px;">
+                                        <button type="button" id="btn-load-preset" class="btn btn-outline"
+                                            style="font-size: 0.8rem;">Wczytaj
+                                            szablon</button>
+                                        <button type="button" id="btn-save-preset" class="btn btn-outline"
+                                            style="font-size: 0.8rem;">Zapisz
+                                            obecną treść</button>
+                                    </div>
+                                </div>
+
+                                <div class="form-group">
+                                    <label>Lista Odbiorców (pliki)</label>
+                                    <div id="file-list-container" class="mb-4">
+                                        <!-- File items will be injected here -->
+                                    </div>
+                                    <div class="file-drop-area" id="drop-area">
+                                        <input type="file" name="files" id="file-input" multiple
+                                            accept=".xlsx,.xls,.doc,.docx,.pdf,.txt,.csv,.png,.jpg,.jpeg">
+                                        <p>Kliknij lub przeciągnij pliki tutaj (xlsx, pdf, docx, itp.)</p>
+                                    </div>
+                                </div>
+
+                            </form>
+                        </div>
+                    </div>
+
+                    <!-- Right Column: Schedule Panel -->
+                    <div class="campaign-schedule-panel">
+                        <div class="card schedule-panel-card">
+                            <div class="schedule-panel-content">
+                                <!-- Calendar -->
+                                <div class="schedule-panel-section">
+                                    <label class="schedule-label">
+                                        <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" fill="none"
+                                            viewBox="0 0 24 24" stroke="currentColor">
+                                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                                d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z" />
+                                        </svg>
+                                        Data wysyłki
+                                    </label>
+                                    <div class="inline-datepicker">
+                                        <div class="datepicker-header">
+                                            <button type="button" class="datepicker-nav-btn" id="inline-dp-prev-month">
+                                                <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18"
+                                                    fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                                    <path stroke-linecap="round" stroke-linejoin="round"
+                                                        stroke-width="2" d="M15 19l-7-7 7-7" />
+                                                </svg>
+                                            </button>
+                                            <span class="datepicker-title" id="inline-dp-month-year"></span>
+                                            <button type="button" class="datepicker-nav-btn" id="inline-dp-next-month">
+                                                <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18"
+                                                    fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                                    <path stroke-linecap="round" stroke-linejoin="round"
+                                                        stroke-width="2" d="M9 5l7 7-7 7" />
+                                                </svg>
+                                            </button>
+                                        </div>
+                                        <div class="datepicker-weekdays">
+                                            <span class="datepicker-weekday">Pn</span>
+                                            <span class="datepicker-weekday">Wt</span>
+                                            <span class="datepicker-weekday">Śr</span>
+                                            <span class="datepicker-weekday">Cz</span>
+                                            <span class="datepicker-weekday">Pt</span>
+                                            <span class="datepicker-weekday">Sb</span>
+                                            <span class="datepicker-weekday">Nd</span>
+                                        </div>
+                                        <div class="datepicker-days" id="inline-dp-days-grid"></div>
+                                    </div>
+                                </div>
+
+                                <!-- Time Picker -->
+                                <div class="schedule-panel-section">
+                                    <label class="schedule-label">
+                                        <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" fill="none"
+                                            viewBox="0 0 24 24" stroke="currentColor">
+                                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                                d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
+                                        </svg>
+                                        Godzina
+                                    </label>
+                                    <div class="time-picker-row">
+                                        <div class="inline-timepicker">
+                                            <div class="timepicker-display compact">
+                                                <div class="timepicker-segment">
+                                                    <button type="button" class="timepicker-btn"
+                                                        id="inline-tp-hour-up">▲</button>
+                                                    <input type="text" class="timepicker-value compact"
+                                                        id="inline-tp-hour" value="12" maxlength="2">
+                                                    <button type="button" class="timepicker-btn"
+                                                        id="inline-tp-hour-down">▼</button>
+                                                </div>
+                                                <span class="timepicker-separator compact">:</span>
+                                                <div class="timepicker-segment">
+                                                    <button type="button" class="timepicker-btn"
+                                                        id="inline-tp-minute-up">▲</button>
+                                                    <input type="text" class="timepicker-value compact"
+                                                        id="inline-tp-minute" value="00" maxlength="2">
+                                                    <button type="button" class="timepicker-btn"
+                                                        id="inline-tp-minute-down">▼</button>
+                                                </div>
+                                            </div>
+                                        </div>
+                                        <div class="time-presets">
+                                            <button type="button" class="time-preset-btn active"
+                                                data-time="now">Teraz</button>
+                                            <button type="button" class="time-preset-btn"
+                                                data-time="08:00">8:00</button>
+                                            <button type="button" class="time-preset-btn"
+                                                data-time="10:00">10:00</button>
+                                            <button type="button" class="time-preset-btn"
+                                                data-time="12:00">12:00</button>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+                            <!-- Sending Mode Tiles -->
+                            <div class="schedule-panel-section schedule-mode-section">
+                                <label class="schedule-label">Tryb wysyłania</label>
+                                <div class="schedule-mode-tiles">
+                                    <button type="button" class="schedule-mode-tile active" data-mode="at_once">Na
+                                        raz</button>
+                                    <button type="button" class="schedule-mode-tile" data-mode="interval">Co
+                                        ile</button>
+                                    <button type="button" class="schedule-mode-tile" data-mode="duration">Przez
+                                        ile</button>
+                                </div>
+
+                                <!-- Interval Mode Fields -->
+                                <div id="interval-fields" class="interval-fields hidden">
+                                    <div class="interval-row">
+                                        <label>Co</label>
+                                        <input type="number" id="interval-minutes" value="2" min="1" max="60">
+                                        <span>min</span>
+                                    </div>
+                                    <div class="interval-row">
+                                        <label>±</label>
+                                        <input type="number" id="interval-variance" value="30" min="0" max="120">
+                                        <span>sek</span>
+                                    </div>
+                                    <div class="validation-error" id="interval-validation-error">
+                                        Wariancja jest za duża dla wybranego interwału
+                                    </div>
+                                </div>
+
+                                <!-- Duration Mode Fields -->
+                                <div id="duration-fields" class="interval-fields hidden">
+                                    <div class="interval-row">
+                                        <label>Przez</label>
+                                        <input type="number" id="duration-minutes" value="40" min="1" max="120">
+                                        <span>min</span>
+                                    </div>
+                                    <div class="interval-row">
+                                        <label>±</label>
+                                        <input type="number" id="duration-variance" value="30" min="0" max="300">
+                                        <span>sek</span>
+                                    </div>
+                                    <div class="validation-error" id="duration-validation-error">
+                                        Wariancja jest za duża dla wybranego czasu
+                                    </div>
+                                </div>
+                            </div>
+                            <!-- Send/Schedule Button -->
+                            <div class="schedule-panel-actions">
+                                <button type="button" id="btn-send-campaign" class="btn btn-send-now">
+                                    Wyślij wiadomości
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                    </div>
+                </div>
+            </div>
+    </div>
+    </div>
+    </div>
+    </main>
+    </div>
+
+    <!-- Modal -->
+    <div id="preset-modal" class="modal hidden">
+        <div class="modal-content">
+            <div class="flex" style="justify-content: space-between; margin-bottom: 1rem;">
+                <h2>Wybierz szablon</h2>
+                <span class="close-modal" style="cursor:pointer; font-size:1.5rem;">&times;</span>
+            </div>
+            <div id="preset-list" class="list-group">
+                <!-- Presets injected here -->
+            </div>
+        </div>
+    </div>
+
+    <!-- Save Modal -->
+    <div id="save-modal" class="modal hidden">
+        <div class="modal-content">
+            <div class="flex" style="justify-content: space-between; margin-bottom: 1rem;">
+                <h2>Zapisz szablon</h2>
+                <span class="close-save-modal" style="cursor:pointer; font-size:1.5rem;">&times;</span>
+            </div>
+            <div class="form-group">
+                <label>Nazwa szablonu</label>
+                <input type="text" id="preset-name-input" placeholder="Np. Oferta standardowa">
+            </div>
+            <div style="text-align: right; margin-top: 1rem;">
+                <button id="btn-confirm-save" class="btn">Zapisz</button>
+            </div>
+        </div>
+    </div>
+
+    <script src="https://cdn.quilljs.com/1.3.6/quill.js"></script>
+    <script type="module" src="./components/sidebar.js"></script>
+    <script type="module" src="./js/new_campaign.js"></script>
+</body>
+
+</html>

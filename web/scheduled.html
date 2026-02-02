@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="pl">
+
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Mail Sender - Zaplanowane</title>
+    <link rel="icon" href="logo.png">
+
+    <!-- Fonts -->
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+
+    <link rel="stylesheet" href="style.css">
+</head>
+
+<body>
+
+    <div class="app-container">
+        <!-- Sidebar Component -->
+        <app-sidebar active="scheduled"></app-sidebar>
+
+        <!-- Main Content -->
+        <main class="main-content">
+            <div id="view-scheduled">
+                <h1>Zaplanowane wiadomości</h1>
+                <div class="card">
+                    <div class="table-container">
+                        <table class="table" id="scheduled-table">
+                            <thead>
+                                <tr>
+                                    <th>ID</th>
+                                    <th>Temat</th>
+                                    <th>Zaplanowano na</th>
+                                    <th class="col-countdown">Pozostało</th>
+                                    <th>Odbiorcy</th>
+                                    <th>Status</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <!-- Injected by JS -->
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
+        </main>
+    </div>
+
+    <script type="module" src="./components/sidebar.js"></script>
+    <script type="module" src="./js/scheduled.js"></script>
+</body>
+
+</html>

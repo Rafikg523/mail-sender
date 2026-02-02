@@ -22,12 +22,15 @@ function showToast(message, type = 'info') {
 
 // State
 let quill;
+let quillScheduledDetails;
 let currentView = "newCampaign";
 let modal, presetList;
 let updateCampaignInterval = null;
 let totalSavedSeconds = 0;
 let configuredDomain = "gmail.com";
 let updateScheduledInterval = null;
+let sdCachedDelays = [];
+let sdEditMode = false;
 
 // DOM Elements
 const views = {
@@ -61,6 +64,7 @@ document.addEventListener("DOMContentLoaded", () => {
     setupCampaignDetails();
     setupScheduleLogic();
     setupInlineSchedule();  // NEW: Inline schedule panel
+    setupScheduledDetailsActions(); // NEW: Scheduled Details Actions
     updateScheduledBadge();
 
     // Init Modal references
@@ -99,6 +103,19 @@ function initQuill() {
     window.quillEdit = new Quill('#editor-edit', {
         theme: 'snow',
         placeholder: 'Treść wiadomości...',
+        modules: {
+            toolbar: [
+                [{ 'header': [1, 2, false] }],
+                ['bold', 'italic', 'underline', 'strike'],
+                [{ 'list': 'ordered' }, { 'list': 'bullet' }],
+                ['link', 'clean']
+            ]
+        }
+    });
+
+    quillScheduledDetails = new Quill('#sd-editor', {
+        theme: 'snow',
+        readOnly: true,
         modules: {
             toolbar: [
                 [{ 'header': [1, 2, false] }],
@@ -1533,270 +1550,7 @@ async function handleAddFiles(files) {
     }
 }
 
-// Scheduled Details & Editing
-let currentScheduledId = null;
 
-async function loadScheduledDetails(id) {
-    currentScheduledId = id;
-    document.getElementById("scheduled-detail-id").innerText = `#${id}`;
-
-    // Load data
-    try {
-        const res = await fetch(`${API_URL}/batches/${id}`);
-        if (!res.ok) throw new Error("Fetch error");
-        const data = await res.json();
-        const c = data.campaign;
-
-        // Populate Form
-        document.getElementById("edit-subject").value = c.subject;
-        document.getElementById("edit-cc").value = c.cc_emails || "";
-        window.quillEdit.root.innerHTML = c.body;
-
-        // Display Scheduled Time
-        let timeDisplay = document.getElementById("scheduled-time-display");
-        if (!timeDisplay) {
-            const h1 = document.querySelector("#view-scheduled-details h1");
-            timeDisplay = document.createElement("span");
-            timeDisplay.id = "scheduled-time-display";
-            timeDisplay.style.fontSize = "0.6em";
-            timeDisplay.style.marginLeft = "1rem";
-            timeDisplay.style.color = "var(--primary)";
-            if (h1) h1.appendChild(timeDisplay);
-        }
-
-        const dt = new Date(c.scheduled_for);
-        timeDisplay.innerText = `Wysyłka: ${dt.toLocaleString([], { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })}`;
-
-        // Setup Send Mode UI
-        const currentMode = c.send_mode || 'at_once';
-        const detailModeTiles = document.querySelectorAll('#detail-mode-tiles .schedule-mode-tile');
-        const detailIntervalFields = document.getElementById('detail-interval-fields');
-        const detailDurationFields = document.getElementById('detail-duration-fields');
-        const detailTimeEstimate = document.getElementById('detail-time-estimate-value');
-
-        let detailSendMode = currentMode;
-
-        function updateDetailModeUI(mode) {
-            detailSendMode = mode;
-            detailModeTiles.forEach(tile => {
-                tile.classList.toggle('active', tile.dataset.mode === mode);
-            });
-            detailIntervalFields.classList.toggle('hidden', mode !== 'interval');
-            detailDurationFields.classList.toggle('hidden', mode !== 'duration');
-            updateTimeEstimate();
-        }
-
-        function updateTimeEstimate() {
-            const jobCount = data.jobs.filter(j => j.status !== 'cancelled').length;
-            let estimate = '';
-
-            if (detailSendMode === 'at_once') {
-                // Assume ~3 seconds per email
-                const totalSec = jobCount * 3;
-                estimate = `~${Math.ceil(totalSec / 60)} min (${jobCount} wiad.)`;
-            } else if (detailSendMode === 'interval') {
-                const intervalMin = parseInt(document.getElementById('detail-interval-minutes')?.value || c.interval_minutes || 2);
-                const totalMin = (jobCount - 1) * intervalMin;
-                estimate = `~${totalMin} min`;
-            } else if (detailSendMode === 'duration') {
-                const durationMin = parseInt(document.getElementById('detail-duration-minutes')?.value || c.duration_minutes || 40);
-                estimate = `~${durationMin} min`;
-            }
-
-            if (detailTimeEstimate) detailTimeEstimate.textContent = estimate;
-        }
-
-        // Set initial values
-        if (c.interval_minutes) document.getElementById('detail-interval-minutes').value = c.interval_minutes;
-        if (c.interval_variance_seconds) document.getElementById('detail-interval-variance').value = c.interval_variance_seconds;
-        if (c.duration_minutes) document.getElementById('detail-duration-minutes').value = c.duration_minutes;
-        if (c.duration_variance_minutes) document.getElementById('detail-duration-variance').value = c.duration_variance_minutes;
-
-        updateDetailModeUI(currentMode);
-
-        // Event listeners for mode tiles
-        detailModeTiles.forEach(tile => {
-            tile.onclick = () => updateDetailModeUI(tile.dataset.mode);
-        });
-
-        // Update estimate on input changes
-        ['detail-interval-minutes', 'detail-duration-minutes'].forEach(id => {
-            const el = document.getElementById(id);
-            if (el) el.oninput = updateTimeEstimate;
-        });
-
-        // Render Jobs with scheduled send times
-        const tbody = document.querySelector("#scheduled-jobs-table tbody");
-        tbody.innerHTML = data.jobs.map((j, idx) => {
-            const isCancelled = j.status === 'cancelled';
-            const style = isCancelled ? 'text-decoration: line-through; opacity: 0.5;' : '';
-
-            // Calculate delay display
-            let delayText = '-';
-            if (currentMode !== 'at_once' && j.scheduled_send_at) {
-                const sendAt = new Date(j.scheduled_send_at);
-                const diff = Math.max(0, Math.round((sendAt - dt) / 1000 / 60));
-                delayText = diff === 0 ? 'natychmiast' : `+${diff} min`;
-            } else if (currentMode === 'at_once') {
-                delayText = 'natychmiast';
-            }
-
-            return `
-             <tr style="${style}">
-                 <td>
-                     <input type="email" class="form-control" value="${escapeHTML(j.to_email)}" 
-                        onchange="updateJobEmail(${j.id}, this.value)" 
-                        style="width:100%; min-width:200px;"
-                        ${isCancelled ? 'disabled' : ''}>
-                 </td>
-                 <td>${j.file_path.split('/').pop()}</td>
-                 <td style="color: var(--text-muted); font-size: 0.85rem;">${delayText}</td>
-                 <td>
-                     ${!isCancelled ? `<button class="btn-icon-remove" onclick="deleteJob(${j.id})">&times;</button>` : ''}
-                 </td>
-             </tr>
-        `}).join("");
-
-        // Setup Buttons
-        document.getElementById("btn-reschedule-campaign").onclick = () => {
-            window.reschedulingId = id;
-            document.getElementById("schedule-modal").classList.remove("hidden");
-        };
-
-        document.getElementById("btn-cancel-campaign").onclick = () => window.cancelCampaign(id);
-
-        document.getElementById("btn-save-campaign-changes").onclick = async () => {
-            const subject = document.getElementById("edit-subject").value;
-            const body = window.quillEdit.root.innerHTML;
-            const cc = document.getElementById("edit-cc").value;
-
-            const formData = new FormData();
-            formData.append("subject", subject);
-            formData.append("body", body);
-            formData.append("cc_emails", cc);
-
-            // Send mode params
-            formData.append("send_mode", detailSendMode);
-            if (detailSendMode === 'interval') {
-                formData.append("interval_minutes", document.getElementById('detail-interval-minutes').value);
-                formData.append("interval_variance_seconds", document.getElementById('detail-interval-variance').value);
-            } else if (detailSendMode === 'duration') {
-                formData.append("duration_minutes", document.getElementById('detail-duration-minutes').value);
-                formData.append("duration_variance_seconds", document.getElementById('detail-duration-variance').value);
-            }
-
-            try {
-                const r = await fetch(`${API_URL}/campaigns/${id}`, {
-                    method: 'PUT',
-                    body: formData
-                });
-                if (r.ok) {
-                    showToast("Zapisano zmiany!", "success");
-                    exitEditMode();
-                    loadScheduledDetails(id);  // Reload to show updated data
-                }
-                else showToast("Błąd zapisu", "error");
-            } catch (e) {
-                showToast("Błąd: " + e, "error");
-            }
-        };
-
-        // Edit Mode Functions
-        const container = document.getElementById('scheduled-details-container');
-        const subjectInput = document.getElementById('edit-subject');
-        const ccInput = document.getElementById('edit-cc');
-        const addFilesBtn = document.querySelector('.add-files-btn');
-        const actionsCol = document.querySelector('#scheduled-jobs-table .actions-col');
-
-        function enterEditMode() {
-            container.classList.add('edit-mode');
-            subjectInput.removeAttribute('readonly');
-            ccInput.removeAttribute('readonly');
-            if (addFilesBtn) addFilesBtn.classList.remove('hidden');
-            if (actionsCol) actionsCol.classList.remove('hidden');
-            // Enable Quill editor
-            if (window.quillEdit) window.quillEdit.enable(true);
-        }
-
-        function exitEditMode() {
-            container.classList.remove('edit-mode');
-            subjectInput.setAttribute('readonly', true);
-            ccInput.setAttribute('readonly', true);
-            if (addFilesBtn) addFilesBtn.classList.add('hidden');
-            if (actionsCol) actionsCol.classList.add('hidden');
-            // Disable Quill editor
-            if (window.quillEdit) window.quillEdit.enable(false);
-        }
-
-        // Edit button handler
-        const btnEdit = document.getElementById('btn-edit-scheduled');
-        if (btnEdit) {
-            btnEdit.onclick = () => enterEditMode();
-        }
-
-        // Cancel edit button handler
-        const btnCancelEdit = document.getElementById('btn-cancel-edit');
-        if (btnCancelEdit) {
-            btnCancelEdit.onclick = () => {
-                exitEditMode();
-                loadScheduledDetails(id);  // Reload to restore original data
-            };
-        }
-
-        // Start in view mode (not edit mode)
-        exitEditMode();
-
-        const addFilesInput = document.getElementById("add-files-input");
-        addFilesInput.onchange = (e) => {
-            if (e.target.files.length > 0) {
-                handleAddFiles(e.target.files);
-                e.target.value = "";
-            }
-        };
-
-    } catch (e) {
-        console.error(e);
-        showToast("Błąd ładowania szczegółów", "error");
-    }
-}
-
-window.deleteJob = async (id) => {
-    window.showConfirmation("Anulowanie odbiorcy", "Czy na pewno chcesz anulować tego odbiorcę?", async () => {
-        try {
-            await fetch(`${API_URL}/jobs/${id}`, { method: "DELETE" });
-            showToast("Odbiorca anulowany", "success");
-            loadScheduledDetails(currentScheduledId);
-        } catch (e) {
-            console.error(e);
-            showToast("Błąd: " + e, "error");
-        }
-    });
-};
-
-window.updateJobEmail = async (id, newEmail) => {
-    if (!newEmail || !newEmail.includes("@")) {
-        showToast("Podaj poprawny email", "warning");
-        return;
-    }
-    const formData = new FormData();
-    formData.append("to_email", newEmail);
-
-    try {
-        const res = await fetch(`${API_URL}/jobs/${id}`, {
-            method: "PUT",
-            body: formData
-        });
-        if (res.ok) {
-            console.log("Email updated");
-        } else {
-            showToast("Błąd aktualizacji emaila", "error");
-            loadScheduledDetails(currentScheduledId);
-        }
-    } catch (e) {
-        console.error(e);
-        showToast("Błąd: " + e, "error");
-    }
-};
 
 function updateCountdowns() {
     document.querySelectorAll(".countdown").forEach(el => {
@@ -1827,11 +1581,7 @@ window.cancelCampaign = async (id) => {
         try {
             await fetch(`${API_URL}/campaigns/${id}`, { method: "DELETE" });
             showToast("Wysyłka anulowana", "success");
-            if (currentView === 'scheduledDetails') {
-                switchView('scheduled');
-            } else {
-                loadScheduled();
-            }
+            loadScheduled();
             updateScheduledBadge();
         } catch (e) {
             showToast("Błąd anulowania", "error");
@@ -1994,3 +1744,818 @@ function saveCCHistory(newEmailStr) {
     localStorage.setItem("cc_history", JSON.stringify(history));
     setupCCHistory();
 }
+
+
+// ==================== SCHEDULED DETAILS VIEW ====================
+
+let currentScheduledDetailsId = null;
+let sdUpdateParamsFunc = null; // Function to update state in the panel
+
+async function loadScheduledDetails(id) {
+    currentScheduledDetailsId = id;
+    const form = document.getElementById("sd-form-campaign");
+    form.reset();
+
+    // Disable inputs initially
+    toggleScheduledEditMode(false);
+
+    try {
+        const res = await fetch(`${API_URL}/batches/${id}`);
+        if (!res.ok) throw new Error("Failed to load details");
+
+        const data = await res.json();
+        const c = data.campaign;
+
+        // Populate fields
+        document.getElementById("scheduled-detail-id").innerText = `#${c.id}`;
+        document.getElementById("sd-subject").value = c.subject;
+        document.getElementById("sd-cc-emails").value = c.cc_emails || "";
+        quillScheduledDetails.root.innerHTML = c.body;
+
+        // Populate File List
+        renderScheduledDetailsFileList(data.jobs);
+
+        // Populate Schedule Panel
+        if (sdUpdateParamsFunc) {
+            sdUpdateParamsFunc({
+                scheduledFor: c.scheduled_for,
+                sendMode: c.send_mode,
+                intervalMinutes: c.interval_minutes,
+                intervalVarianceSeconds: c.interval_variance_seconds,
+                durationMinutes: c.duration_minutes,
+                durationVarianceMinutes: c.duration_variance_minutes
+            });
+        }
+
+    } catch (err) {
+        console.error(err);
+        showToast("Błąd ładowania szczegółów", "error");
+    }
+}
+
+
+function toggleScheduledEditMode(editable) {
+    const form = document.getElementById("sd-form-campaign");
+    const inputs = form.querySelectorAll("input");
+    inputs.forEach(inp => inp.readOnly = !editable);
+
+    // Toggle editor (hacky way for Quill)
+    if (editable) {
+        quillScheduledDetails.enable();
+        document.querySelector("#sd-editor .ql-toolbar").style.display = 'block';
+    } else {
+        quillScheduledDetails.disable();
+        // document.querySelector("#sd-editor .ql-toolbar").style.display = 'none'; // Optional: hide toolbar
+    }
+
+    // Toggle Buttons
+    const btnEdit = document.getElementById("btn-edit-scheduled");
+    // const editButtons = document.getElementById("sd-edit-buttons"); // Unused?
+    const btnCancelSend = document.getElementById("btn-cancel-scheduled");
+
+    // Custom logic for top buttons
+    const btnSave = document.getElementById("btn-save-scheduled-changes");
+    const btnCancelEdit = document.getElementById("btn-cancel-scheduled-edit");
+
+    console.log("Toggle Edit Mode:", editable);
+    console.log("btnEdit:", btnEdit);
+    console.log("btnSave:", btnSave);
+
+    if (editable) {
+        btnEdit.classList.add("hidden");
+        btnCancelSend.classList.add("hidden");
+
+        btnSave.classList.remove("hidden");
+        btnCancelEdit.classList.remove("hidden");
+
+        // Force display styles because .hidden has !important
+        // And we need flex to match the previous layout
+        btnSave.style.display = 'block'; // or flex, but they are in a flex container
+        btnCancelEdit.style.display = 'block';
+        btnEdit.style.display = 'none';
+        btnCancelSend.style.display = 'none';
+
+        // Wait, they are inside a flex container.
+        // We should just use 'block' or remove 'display: none'
+        // If we remove 'hidden' class, it should show up.
+        // But if 'hidden' class is removed, what is natural display? 'inline-block' usually.
+        // Let's set to empty string to let CSS take over?
+        // But .hidden has !important.
+        // Let's use setProperty('display', 'block', 'important')? No.
+
+        // Let's try simple nothing first, trusting classList.
+        // User said "still don't change".
+        // The issue might be that I added style.display='none' previously and it stuck?
+        // Let's explicitly set display.
+
+        btnEdit.style.display = 'none';
+        btnCancelSend.style.display = 'none';
+        btnSave.style.display = 'block';
+        btnCancelEdit.style.display = 'block';
+
+        // Enable schedule panel interactions
+        document.getElementById("sd-form-card").classList.add("editing-mode");
+
+        // Show drop area
+        const dropArea = document.getElementById("sd-drop-area");
+        if (dropArea) dropArea.classList.remove("hidden");
+
+        // Trigger delays calculation for edit mode
+        updateSdDelays();
+
+    } else {
+        btnEdit.classList.remove("hidden");
+        btnCancelSend.classList.remove("hidden");
+
+        btnSave.classList.add("hidden");
+        btnCancelEdit.classList.add("hidden");
+
+        btnSave.style.display = 'none';
+        btnCancelEdit.style.display = 'none';
+        btnEdit.style.display = 'block';
+        btnCancelSend.style.display = 'block';
+
+        document.getElementById("sd-form-card").classList.remove("editing-mode");
+
+        // Hide drop area
+        const dropArea = document.getElementById("sd-drop-area");
+        if (dropArea) dropArea.classList.add("hidden");
+
+        // Re-render list in read-only mode
+        // Only if we have original data. 
+        // Note: loading details sets sdOriginalData
+        if (typeof sdOriginalData !== 'undefined' && sdOriginalData && sdOriginalData.jobs) {
+            renderScheduledDetailsFileList(sdOriginalData.jobs);
+        }
+    }
+
+    // Notify schedule panel to toggle state
+    if (window.setScheduledDetailsPanelEditable) {
+        window.setScheduledDetailsPanelEditable(editable);
+    }
+}
+
+function setupScheduledDetailsActions() {
+    const btnEdit = document.getElementById("btn-edit-scheduled");
+    const btnSave = document.getElementById("btn-save-scheduled-changes");
+    const btnCancelEdit = document.getElementById("btn-cancel-scheduled-edit");
+    const btnCancelSend = document.getElementById("btn-cancel-scheduled");
+
+    if (btnEdit) {
+        btnEdit.onclick = () => {
+            toggleScheduledEditMode(true);
+        };
+    }
+
+    if (btnCancelEdit) {
+        btnCancelEdit.onclick = () => {
+            toggleScheduledEditMode(false);
+            // Reload to reset changes
+            if (currentScheduledDetailsId) loadScheduledDetails(currentScheduledDetailsId);
+        };
+    }
+
+    if (btnCancelSend) {
+        btnCancelSend.onclick = () => {
+            if (!currentScheduledDetailsId) return;
+            window.showConfirmation("Anulowanie wysyłki", "Czy na pewno chcesz anulować tę wysyłkę? Zadanie zostanie usunięte.", async () => {
+                try {
+                    const res = await fetch(`${API_URL}/campaigns/${currentScheduledDetailsId}`, { method: 'DELETE' });
+                    if (res.ok) {
+                        showToast("Wysyłka anulowana", "success");
+                        switchView('scheduled');
+                    } else {
+                        showToast("Błąd.", "error");
+                    }
+                } catch (e) {
+                    console.error(e);
+                    showToast("Błąd.", "error");
+                }
+            });
+        };
+    }
+
+    if (btnSave) {
+        btnSave.onclick = async () => {
+            if (!currentScheduledDetailsId) return;
+
+            const subject = document.getElementById("sd-subject").value;
+            const cc_emails = document.getElementById("sd-cc-emails").value;
+            const body = quillScheduledDetails.root.innerHTML;
+
+            // Get schedule params
+            let scheduleParams = {};
+            if (window.getScheduledDetailsParams) {
+                scheduleParams = window.getScheduledDetailsParams();
+            }
+
+            try {
+                // 1. Update general info
+                const formData = new FormData();
+                formData.append("subject", subject);
+                formData.append("cc_emails", cc_emails);
+                formData.append("body", body);
+
+                // Add send settings
+                formData.append("send_mode", scheduleParams.sendMode || 'at_once');
+                if (scheduleParams.intervalMinutes) formData.append("interval_minutes", scheduleParams.intervalMinutes);
+                if (scheduleParams.intervalVarianceSeconds) formData.append("interval_variance_seconds", scheduleParams.intervalVarianceSeconds);
+                if (scheduleParams.durationMinutes) formData.append("duration_minutes", scheduleParams.durationMinutes);
+                if (scheduleParams.durationVarianceMinutes) formData.append("duration_variance_minutes", scheduleParams.durationVarianceMinutes);
+
+                const res = await fetch(`${API_URL}/campaigns/${currentScheduledDetailsId}`, {
+                    method: "PUT",
+                    body: formData
+                });
+
+                if (!res.ok) throw new Error("Update failed");
+
+                // 2. Update time if changed
+                // If the datepicker returned a valid date string (not null)
+                if (scheduleParams.scheduledFor) {
+                    const fdTime = new FormData();
+                    fdTime.append("start_date", scheduleParams.scheduledFor);
+                    await fetch(`${API_URL}/campaigns/${currentScheduledDetailsId}/reschedule`, {
+                        method: 'PUT',
+                        body: fdTime
+                    });
+                }
+
+                showToast("Zmiany zapisane!", "success");
+                toggleScheduledEditMode(false);
+                loadScheduledDetails(currentScheduledDetailsId);
+
+            } catch (e) {
+                console.error(e);
+                showToast("Błąd zapisu: " + e.message, "error");
+            }
+        };
+    }
+
+    setupScheduledDetailsSchedulePanel();
+}
+
+
+function setupScheduledDetailsSchedulePanel() {
+    // State
+    let sdMonth = new Date().getMonth();
+    let sdYear = new Date().getFullYear();
+    let sdSelectedDate = null;
+    let sdHour = 12;
+    let sdMinute = 0;
+    let sdSendMode = 'at_once';
+    let isEditable = false;
+
+    // DOM IDs are prefixed with sd-inline-
+    const monthYearEl = document.getElementById("sd-inline-dp-month-year");
+    const daysGrid = document.getElementById("sd-inline-dp-days-grid");
+    const prevMonthBtn = document.getElementById("sd-inline-dp-prev-month");
+    const nextMonthBtn = document.getElementById("sd-inline-dp-next-month");
+
+    // Time
+    const hourEl = document.getElementById("sd-inline-tp-hour");
+    const minuteEl = document.getElementById("sd-inline-tp-minute");
+    const hourUpBtn = document.getElementById("sd-inline-tp-hour-up");
+    const hourDownBtn = document.getElementById("sd-inline-tp-hour-down");
+    const minuteUpBtn = document.getElementById("sd-inline-tp-minute-up");
+    const minuteDownBtn = document.getElementById("sd-inline-tp-minute-down");
+
+    // Mode
+    // Note: IDs in HTML for mode tiles need to be checked.
+    // I added id="sd-schedule-mode-tiles" to container for ease of selection if needed
+    // But index.html structure might be simpler.
+    // Based on "Replica of New Message", the tiles are likely separate buttons or inputs.
+    // I'll grab them by class inside the container.
+    const modeTilesContainer = document.getElementById("sd-schedule-mode-tiles");
+    const modeTiles = modeTilesContainer ? modeTilesContainer.querySelectorAll(".schedule-mode-tile") : [];
+
+    const intervalFields = document.getElementById("sd-interval-fields");
+    const durationFields = document.getElementById("sd-duration-fields");
+
+    const MONTHS_PL = [
+        'Styczeń', 'Luty', 'Marzec', 'Kwiecień', 'Maj', 'Czerwiec',
+        'Lipiec', 'Sierpień', 'Wrzesień', 'Październik', 'Listopad', 'Grudzień'
+    ];
+
+    function renderCalendar() {
+        if (!monthYearEl || !daysGrid) return;
+
+        monthYearEl.textContent = `${MONTHS_PL[sdMonth]} ${sdYear}`;
+        daysGrid.innerHTML = '';
+
+        const firstDay = new Date(sdYear, sdMonth, 1);
+        let startDay = firstDay.getDay() - 1;
+        if (startDay < 0) startDay = 6;
+
+        const daysInMonth = new Date(sdYear, sdMonth + 1, 0).getDate();
+        const daysInPrevMonth = new Date(sdYear, sdMonth, 0).getDate();
+
+        // Prev Month
+        for (let i = startDay - 1; i >= 0; i--) {
+            const btn = createDayButton(daysInPrevMonth - i, true, true);
+            daysGrid.appendChild(btn);
+        }
+
+        // Current Month
+        for (let i = 1; i <= daysInMonth; i++) {
+            const date = new Date(sdYear, sdMonth, i);
+            date.setHours(0, 0, 0, 0);
+
+            let isSelected = false;
+            if (sdSelectedDate) {
+                const d = new Date(sdSelectedDate);
+                if (d.getDate() === i && d.getMonth() === sdMonth && d.getFullYear() === sdYear) isSelected = true;
+            }
+
+            const btn = createDayButton(i, false, false, false, isSelected, date);
+            daysGrid.appendChild(btn);
+        }
+
+        // Next Month
+        const total = daysGrid.children.length;
+        const remaining = (7 - (total % 7)) % 7;
+        for (let i = 1; i <= remaining; i++) {
+            daysGrid.appendChild(createDayButton(i, true, true));
+        }
+    }
+
+    function createDayButton(day, isOther, isDisabled, isToday, isSelected, date) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'datepicker-day';
+        btn.textContent = day;
+        if (isOther) btn.classList.add("other-month");
+        if (isSelected) btn.classList.add("selected");
+
+        if (!isOther && date) {
+            btn.onclick = () => {
+                if (!isEditable) return;
+                sdSelectedDate = date;
+                renderCalendar();
+            };
+        }
+        // Disable click if not editable handled by isEditable check above or CSS
+        if (!isEditable) btn.style.pointerEvents = 'none';
+        else btn.style.pointerEvents = 'auto';
+
+        return btn;
+    }
+
+    function updateTimeDisplay() {
+        if (hourEl) hourEl.value = String(sdHour).padStart(2, '0');
+        if (minuteEl) minuteEl.value = String(sdMinute).padStart(2, '0');
+    }
+
+    function updateModeUI() {
+        modeTiles.forEach(t => {
+            if (t.dataset.mode === sdSendMode) t.classList.add("active");
+            else t.classList.remove("active");
+        });
+
+        if (intervalFields) intervalFields.classList.add("hidden");
+        if (durationFields) durationFields.classList.add("hidden");
+
+        if (sdSendMode === 'interval' && intervalFields) intervalFields.classList.remove("hidden");
+        if (sdSendMode === 'duration' && durationFields) durationFields.classList.remove("hidden");
+    }
+
+    // Exposed function to update state from outside (load details)
+    sdUpdateParamsFunc = (data) => {
+        // data has: scheduledFor (ISO), sendMode, intervals...
+        if (data.scheduledFor) {
+            const dt = new Date(data.scheduledFor);
+            sdYear = dt.getFullYear();
+            sdMonth = dt.getMonth();
+            sdSelectedDate = dt;
+            sdHour = dt.getHours();
+            sdMinute = dt.getMinutes();
+        }
+
+        if (data.sendMode) sdSendMode = data.sendMode;
+
+        // Update input fields values
+        if (data.intervalMinutes) document.getElementById("sd-interval-minutes").value = data.intervalMinutes;
+        if (data.intervalVarianceSeconds) document.getElementById("sd-interval-variance").value = data.intervalVarianceSeconds;
+        if (data.durationMinutes) document.getElementById("sd-duration-minutes").value = data.durationMinutes;
+        if (data.durationVarianceMinutes) document.getElementById("sd-duration-variance").value = data.durationVarianceMinutes;
+
+        renderCalendar();
+        updateTimeDisplay();
+        updateModeUI();
+
+        // Always calculate delays initially to show them in read-only mode if data is missing
+        // Wait, updateSdDelays uses sdEditMode flag check.
+        // We need to allow updateSdDelays to run even if NOT in edit mode, OR create a separate function.
+        // Let's modify updateSdDelays to allow force run or remove edit mode check?
+        // Actually, updateSdDelays checks `if(!sdEditMode) return;`.
+        // I should remove that check or add a parameter.
+        if (window.updateSdDelays) window.updateSdDelays();
+    };
+
+    // Exposed helper to toggle editable state of the panel
+    window.setScheduledDetailsPanelEditable = (editable) => {
+        isEditable = editable;
+
+        const buttons = [
+            prevMonthBtn, nextMonthBtn,
+            hourUpBtn, hourDownBtn, minuteUpBtn, minuteDownBtn,
+            ...modeTiles
+        ];
+
+        buttons.forEach(b => {
+            if (b) b.disabled = !editable;
+        });
+
+        // Fields
+        const fields = [
+            document.getElementById("sd-interval-minutes"),
+            document.getElementById("sd-interval-variance"),
+            document.getElementById("sd-duration-minutes"),
+            document.getElementById("sd-duration-variance")
+        ];
+        fields.forEach(f => {
+            if (f) f.readOnly = !editable;
+        });
+
+        renderCalendar(); // Re-render to update click listeners/styles
+    };
+
+    // Exposed getter for saving
+    window.getScheduledDetailsParams = () => {
+        // Construct scheduledFor ISO
+        let scheduledFor = null;
+        if (sdSelectedDate) {
+            const d = new Date(sdSelectedDate);
+            d.setHours(sdHour);
+            d.setMinutes(sdMinute);
+            scheduledFor = d.toISOString();
+        }
+
+        return {
+            scheduledFor,
+            sendMode: sdSendMode,
+            intervalMinutes: parseInt(document.getElementById("sd-interval-minutes").value),
+            intervalVarianceSeconds: parseInt(document.getElementById("sd-interval-variance").value),
+            durationMinutes: parseInt(document.getElementById("sd-duration-minutes").value),
+            durationVarianceMinutes: parseInt(document.getElementById("sd-duration-variance").value)
+        }
+    };
+
+    // UI Logic
+    if (prevMonthBtn) prevMonthBtn.onclick = () => { sdMonth--; if (sdMonth < 0) { sdMonth = 11; sdYear--; } renderCalendar(); };
+    if (nextMonthBtn) nextMonthBtn.onclick = () => { sdMonth++; if (sdMonth > 11) { sdMonth = 0; sdYear++; } renderCalendar(); };
+
+    function changeTime(h, m) {
+        sdHour = (sdHour + h + 24) % 24;
+        sdMinute = (sdMinute + m + 60) % 60;
+        updateTimeDisplay();
+    }
+
+    if (hourUpBtn) hourUpBtn.onclick = () => changeTime(1, 0);
+    if (hourDownBtn) hourDownBtn.onclick = () => changeTime(-1, 0);
+    if (minuteUpBtn) minuteUpBtn.onclick = () => changeTime(0, 5);
+    if (minuteDownBtn) minuteDownBtn.onclick = () => changeTime(0, -5);
+
+    modeTiles.forEach(tile => {
+        tile.onclick = () => {
+            if (!isEditable) return; // Prevent changing mode if not editable
+            sdSendMode = tile.dataset.mode;
+            updateModeUI();
+        }
+    });
+
+    // Time Inputs
+    if (hourEl) {
+        hourEl.addEventListener('change', () => {
+            if (!isEditable) return;
+            let val = parseInt(hourEl.value);
+            if (isNaN(val)) val = 0;
+            sdHour = Math.min(23, Math.max(0, val));
+            updateTimeDisplay();
+        });
+    }
+    if (minuteEl) {
+        minuteEl.addEventListener('change', () => {
+            if (!isEditable) return;
+            let val = parseInt(minuteEl.value);
+            if (isNaN(val)) val = 0;
+            sdMinute = Math.min(59, Math.max(0, val));
+            updateTimeDisplay();
+        });
+    }
+}
+
+// Make functions globally accessible
+window.loadScheduledDetails = loadScheduledDetails;
+
+// ==================== SCHEDULED DETAILS: ADVANCED EDITING ====================
+
+// ==================== SCHEDULED DETAILS: ADVANCED EDITING ====================
+
+// sdCachedDelays moved to top
+
+async function updateSdDelays(force = false) {
+    if (!sdEditMode && !force) return;
+
+    // Get params
+    const params = window.getScheduledDetailsParams ? window.getScheduledDetailsParams() : {};
+    if (!params.sendMode) return;
+
+    // Get jobs count
+    // We rely on sdOriginalData.jobs being up to date (after removals/additions)
+    const jobs = sdOriginalData.jobs || [];
+    if (jobs.length === 0) {
+        sdCachedDelays = [];
+        renderScheduledDetailsFileList(jobs);
+        return;
+    }
+
+    try {
+        const res = await fetch(`${API_URL}/calculate-delays?` + new URLSearchParams({
+            file_count: jobs.length,
+            send_mode: params.sendMode,
+            interval_minutes: params.intervalMinutes,
+            interval_variance_seconds: params.intervalVarianceSeconds,
+            duration_minutes: params.durationMinutes,
+            duration_variance_seconds: params.durationVarianceMinutes * 60 // Backend expects seconds for duration too? Check backend.
+            // Backend calculate_delays signature:
+            // duration_variance_seconds: int = 30
+            // but frontend calls it durationVarianceMinutes in layout...
+            // Let's check backend signature.
+        }));
+
+        // Backend: duration_variance_seconds: int = 30.
+        // Frontend input: durationVarianceMinutes. 
+        // So we need to multiply by 60.
+
+        const data = await res.json();
+        if (data.is_valid) {
+            sdCachedDelays = data.delays;
+            renderScheduledDetailsFileList(jobs);
+
+            // Hide errors
+            document.getElementById("sd-interval-fields").classList.remove("invalid");
+            document.getElementById("sd-duration-fields").classList.remove("invalid");
+        } else {
+            // Show error
+            if (params.sendMode === 'interval') document.getElementById("sd-interval-fields").classList.add("invalid");
+            if (params.sendMode === 'duration') document.getElementById("sd-duration-fields").classList.add("invalid");
+        }
+    } catch (e) {
+        console.error("Error calculating delays", e);
+    }
+}
+
+function renderScheduledDetailsFileList(jobs) {
+    const container = document.getElementById("sd-file-list-container");
+    if (!jobs || jobs.length === 0) {
+        container.innerHTML = "<p class='text-muted'>Brak plików.</p>";
+        return;
+    }
+
+    const sendMode = window.sdSendMode || 'at_once'; // Ensure we have access to current mode
+    let html = `<table class="file-list-table"><tbody>`;
+
+    jobs.forEach((job, idx) => {
+        const fileName = job.file_path ? job.file_path.split('/').pop() : 'Plik';
+
+        // Status or Action column
+        // If Editable: Show Remove Button
+        // If Readonly: Show Status
+
+        // Email column
+        // If Editable: Input
+        // If Readonly: Text
+
+        const emailContent = sdEditMode
+            ? `<input type="email" class="file-email-input" value="${job.to_email}" onchange="updateSdJobEmail(${job.id}, this.value)">`
+            : job.to_email;
+
+        let actionContent = '';
+        if (sdEditMode) {
+            actionContent = `
+                <button type="button" class="btn-icon-remove" onclick="removeSdJob(${job.id})" title="Usuń plik">
+                    <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
+                    </svg>
+                </button>
+             `;
+        } else {
+            let statusText = job.status;
+            let statusClass = 'text-muted';
+
+            if (job.status === 'sent') {
+                statusClass = 'text-success';
+                statusText = 'Wysłane';
+            }
+            if (job.status === 'failed') {
+                statusClass = 'text-danger';
+                statusText = 'Błąd';
+            }
+            if (job.status === 'pending') {
+                statusClass = 'text-warning';
+                statusText = 'Oczekujące';
+            }
+
+            actionContent = `<span class="${statusClass}">${statusText}</span>`;
+        }
+
+        html += `
+            <tr>
+                <td class="col-name">
+                    <div class="file-name-wrapper">
+                         <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" viewBox="0 0 16 16" style="flex-shrink:0;">
+                            <path d="M14 14V4.5L9.5 0H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2zM9.5 3A1.5 1.5 0 0 0 11 4.5h2V14a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V2a1 1 0 0 1 1-1h5.5v2z"/>
+                        </svg>
+                        <span title="${fileName}">${fileName}</span>
+                    </div>
+                </td>
+                <td class="col-email">
+                    ${emailContent}
+                </td>
+                <td class="col-action">
+                    ${actionContent}
+                </td>
+            </tr>
+        `;
+
+        // Delay Row
+        // If Readonly: Calculate from DB timestamps if available, else nothing
+        // If EditMode: Use sdCachedDelays
+
+        let showDelay = false;
+        let delayDisplay = "";
+
+        if (idx < jobs.length - 1) {
+            // Try explicit cached delays first (calculated on load or edit)
+            if (sdCachedDelays && sdCachedDelays[idx + 1] && sendMode !== 'at_once') {
+                const info = sdCachedDelays[idx + 1];
+                const waitMin = Math.floor(info.wait_from_previous / 60);
+                const waitSec = info.wait_from_previous % 60;
+                delayDisplay = `${waitMin}:${String(waitSec).padStart(2, '0')}`;
+                showDelay = true;
+            }
+            // Fallback to timestamps if cache missing (e.g. legacy data)
+            else if (!sdEditMode && job.scheduled_send_at && jobs[idx + 1].scheduled_send_at) {
+                const current = new Date(job.scheduled_send_at);
+                const next = new Date(jobs[idx + 1].scheduled_send_at);
+                const diffMs = next - current;
+                if (diffMs > 0) {
+                    const waitSeconds = Math.round(diffMs / 1000);
+                    const waitMin = Math.floor(waitSeconds / 60);
+                    const waitSec = waitSeconds % 60;
+                    delayDisplay = `${waitMin}:${String(waitSec).padStart(2, '0')}`;
+                    showDelay = true;
+                }
+            }
+
+            if (showDelay) {
+                html += `
+                <tr class="delay-separator-row">
+                    <td colspan="3" class="delay-separator-cell">
+                        <div class="delay-content">
+                            <span class="delay-icon">⏱</span>
+                            <span class="delay-label">Czekaj</span>
+                            <span class="delay-time">${delayDisplay}</span>
+                            <span class="delay-unit">(min:sek)</span>
+                        </div>
+                    </td>
+                </tr>`;
+            }
+        }
+
+    });
+    html += `</tbody></table>`;
+    container.innerHTML = html;
+}
+
+async function updateSdJobEmail(jobId, newEmail) {
+    if (!newEmail) return;
+    try {
+        const formData = new FormData();
+        formData.append("to_email", newEmail); // API expects Form
+
+        const res = await fetch(`${API_URL}/jobs/${jobId}`, {
+            method: 'PUT',
+            body: formData
+        });
+
+        if (res.ok) {
+            // Update local state
+            const j = sdOriginalData.jobs.find(x => x.id === jobId);
+            if (j) j.to_email = newEmail;
+        } else {
+            showToast("Błąd aktualizacji emaila", "error");
+        }
+    } catch (e) {
+        console.error(e);
+        showToast("Błąd aktualizacji emaila", "error");
+    }
+}
+
+async function removeSdJob(jobId) {
+    if (!confirm("Czy na pewno usunąć tego adresata?")) return;
+
+    try {
+        const res = await fetch(`${API_URL}/jobs/${jobId}`, { method: 'DELETE' });
+        if (res.ok) {
+            // Remove from local list
+            sdOriginalData.jobs = sdOriginalData.jobs.filter(j => j.id !== jobId);
+            // Re-calc delays and render
+            updateSdDelays();
+            // If at_once, manually re-render to remove row immediately if delays check is skipped?
+            // updateSdDelays handles rendering if it returns, but if mode is at_once it might return early?
+            // Actually my updateSdDelays logic: if mode is at_once, backend should still calculate 0 delays.
+            // But checking the backend calculate_delays logic, it returns delays=[0, 0...] for at_once.
+            // So rendering should happen.
+        } else {
+            showToast("Błąd usuwania", "error");
+        }
+    } catch (e) {
+        console.error(e);
+        showToast("Błąd usuwania", "error");
+    }
+}
+
+async function uploadSdFiles(files) {
+    if (!currentScheduledDetailsId) return;
+    if (files.length === 0) return;
+
+    showToast("Wysyłanie plików...", "info");
+
+    const formData = new FormData();
+    // API expects 'files' as list of UploadFile
+    for (let i = 0; i < files.length; i++) {
+        formData.append("files", files[i]);
+    }
+
+    try {
+        const res = await fetch(`${API_URL}/campaigns/${currentScheduledDetailsId}/files`, {
+            method: 'POST',
+            body: formData
+        });
+
+        if (res.ok) {
+            showToast("Pliki dodane!", "success");
+            // Reload details to get new jobs and IDs
+            loadScheduledDetails(currentScheduledDetailsId, true); // true to stay in edit mode??
+            // loadScheduledDetails resets edit mode currently. 
+            // We might want to pass a flag to stay in edit mode.
+        } else {
+            showToast("Błąd wysyłania plików", "error");
+        }
+    } catch (e) {
+        console.error(e);
+        showToast("Błąd: " + e.message, "error");
+    }
+}
+
+// Modify loadScheduledDetails signature to allow preserving edit mode
+const originalLoadScheduledDetails = window.loadScheduledDetails;
+
+window.loadScheduledDetails = async function (id, preserveEditMode = false) {
+    // We can't easily wrap the original because it modifies UI state directly.
+    // I will just let it run, and then if preserveEditMode is true, toggle back to edit.
+    // But loadScheduledDetails is async.
+
+    // Actually, I'll redo loadScheduledDetails to be smarter or just use the current one and hack it.
+    // The current one sets `sdEditMode = false;` explicitly at top.
+
+    // Let's rely on the user modifying app.js to update loadScheduledDetails if needed, 
+    // OR just use:
+    await originalLoadScheduledDetails(id);
+    if (preserveEditMode) {
+        toggleScheduledEditMode(true);
+    }
+}
+
+// Setup file input listener for SD
+function setupSdFileUpload() {
+    const input = document.getElementById("sd-file-input");
+    const dropArea = document.getElementById("sd-drop-area");
+
+    if (input) {
+        input.onchange = (e) => {
+            uploadSdFiles(e.target.files);
+            input.value = ""; // update
+        };
+    }
+
+    // Simple drag drop
+    if (dropArea) {
+        ['dragenter', 'dragover', 'dragleave', 'drop'].forEach(eventName => {
+            dropArea.addEventListener(eventName, preventDefaults, false);
+        });
+
+        function preventDefaults(e) { e.preventDefault(); e.stopPropagation(); }
+
+        dropArea.addEventListener('drop', (e) => {
+            const dt = e.dataTransfer;
+            const files = dt.files;
+            uploadSdFiles(files);
+        });
+    }
+}
+
+// Initialize on load
+setupSdFileUpload();

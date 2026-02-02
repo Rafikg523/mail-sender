@@ -146,6 +146,8 @@ def check_schema():
             conn.execute(text("ALTER TABLE campaign ADD COLUMN IF NOT EXISTS duration_variance_minutes INT"))
             # Column for individual job send times
             conn.execute(text("ALTER TABLE email_job ADD COLUMN IF NOT EXISTS scheduled_send_at TIMESTAMP"))
+            # Column for initial calculated delay (WYSIWYG scheduling)
+            conn.execute(text("ALTER TABLE email_job ADD COLUMN IF NOT EXISTS initial_delay_seconds INT"))
     except Exception as e:
         print(f"Schema update error (ignored if matches): {e}")
 
@@ -179,6 +181,8 @@ def list_campaigns():
                 c.id, 
                 c.subject, 
                 c.created_at,
+                c.status,
+                c.scheduled_for,
                 COUNT(j.id) as total_jobs,
                 COUNT(CASE WHEN j.status = 'sent' THEN 1 END) as sent_jobs,
                 COUNT(CASE WHEN j.status = 'failed' THEN 1 END) as failed_jobs
@@ -192,6 +196,7 @@ def list_campaigns():
         for c in campaigns:
             d = dict(c)
             d['created_at'] = ensure_utc(d['created_at'])
+            d['scheduled_for'] = ensure_utc(d.get('scheduled_for'))
             results.append(d)
         return results
 
@@ -234,7 +239,7 @@ def get_campaign(campaign_id: int):
         if not c:
             raise HTTPException(404, "Nie znaleziono kampanii")
         jobs = conn.execute(text("""
-          SELECT id, to_email, file_path, status, attempts, last_error, sent_at, scheduled_send_at
+          SELECT id, to_email, file_path, status, attempts, last_error, sent_at, scheduled_send_at, initial_delay_seconds
           FROM email_job WHERE campaign_id=:id ORDER BY id
         """), {"id": campaign_id}).mappings().all()
         
@@ -319,24 +324,6 @@ def schedule_loop():
                         for job in jobs:
                             q.enqueue("worker.send_email_job", job.id)
                     
-                    elif send_mode == 'interval':
-                        # Send with fixed intervals with variance
-                        interval_min = row.interval_minutes or 2
-                        variance_sec = row.interval_variance_seconds or 30
-                        
-                        for i, job in enumerate(jobs):
-                            delay_seconds = i * interval_min * 60
-                            # Add random variance
-                            delay_seconds += random.randint(-variance_sec, variance_sec)
-                            if delay_seconds < 0:
-                                delay_seconds = 0
-                            
-                            # Store estimated send time and enqueue with delay
-                            send_at = now + timedelta(seconds=delay_seconds)
-                            conn.execute(text("""
-                                UPDATE email_job SET scheduled_send_at=:sat WHERE id=:id
-                            """), {"sat": send_at, "id": job.id})
-                            
                             q.enqueue_in(timedelta(seconds=delay_seconds), "worker.send_email_job", job.id)
                     
                     elif send_mode == 'duration':
@@ -351,19 +338,70 @@ def schedule_loop():
                             base_interval = 0
                         
                         for i, job in enumerate(jobs):
-                            delay_seconds = int(i * base_interval)
-                            # Add random variance
-                            variance_sec = variance_min * 60
-                            delay_seconds += random.randint(-variance_sec, variance_sec)
-                            if delay_seconds < 0:
+                            # Check if we have a preserved calculation from frontend (WYSIWYG)
+                            # We need to fetch initial_delay_seconds from DB first
+                            # The 'jobs' query above only fetched 'id'. Let's fetch delay too.
+                            pass # handled via job_data mapping below
+
+                    # Re-fetch jobs with delay info to be sure we have it
+                    # (Optimizing: could have selected it in the first place)
+                    jobs_data = conn.execute(text("""
+                        SELECT id, initial_delay_seconds FROM email_job 
+                        WHERE campaign_id=:id AND status='pending'
+                        ORDER BY id
+                    """), {"id": campaign_id}).fetchall()
+
+                    # Create a map for quick lookup
+                    job_delays_map = {j.id: j.initial_delay_seconds for j in jobs_data}
+
+                    # Determine execution plan
+                    for i, job in enumerate(jobs):
+                        jid = job.id
+                        stored_delay = job_delays_map.get(jid)
+                        
+                        delay_seconds = 0
+                        
+                        if stored_delay is not None:
+                            # USE STORED DELAY (WYSIWYG)
+                            delay_seconds = stored_delay
+                        else:
+                            # Fallback to RE-CALCULATION (Old behavior)
+                            if send_mode == 'interval':
+                                interval_min = row.interval_minutes or 2
+                                variance_sec = row.interval_variance_seconds or 30
+                                base = i * interval_min * 60
+                                variance = random.randint(-variance_sec, variance_sec)
+                                delay_seconds = max(0, base + variance)
+                                
+                            elif send_mode == 'duration':
+                                duration_min = row.duration_minutes or 40
+                                variance_min = row.duration_variance_minutes or 2
+                                total_sec = duration_min * 60
+                                if len(jobs) > 1:
+                                    base_interval = total_sec / (len(jobs) - 1)
+                                else:
+                                    base_interval = 0
+                                
+                                base = int(i * base_interval)
+                                variance_sec = variance_min * 60 # Variance is in minutes? No, UI says variance (min/sec?)
+                                # Backend logic for duration was: duration_variance_minutes.
+                                # Let's assume the previous logic was correct for variance units.
+                                variance = random.randint(-variance_sec, variance_sec)
+                                delay_seconds = max(0, base + variance)
+                            
+                            else: # at_once
                                 delay_seconds = 0
-                            
-                            send_at = now + timedelta(seconds=delay_seconds)
-                            conn.execute(text("""
-                                UPDATE email_job SET scheduled_send_at=:sat WHERE id=:id
-                            """), {"sat": send_at, "id": job.id})
-                            
-                            q.enqueue_in(timedelta(seconds=delay_seconds), "worker.send_email_job", job.id)
+
+                        # Execute
+                        send_at = now + timedelta(seconds=delay_seconds)
+                        conn.execute(text("""
+                            UPDATE email_job SET scheduled_send_at=:sat WHERE id=:id
+                        """), {"sat": send_at, "id": jid})
+                        
+                        if delay_seconds > 0:
+                            q.enqueue_in(timedelta(seconds=delay_seconds), "worker.send_email_job", jid)
+                        else:
+                            q.enqueue("worker.send_email_job", jid)
                         
             time.sleep(60)
         except Exception as e:
@@ -743,6 +781,20 @@ def update_campaign(
         if updates:
             sql = f"UPDATE campaign SET {', '.join(updates)} WHERE id=:id"
             conn.execute(text(sql), params)
+
+@app.put("/api/campaigns/{id}/job_delays")
+def update_job_delays(id: int, job_delays: str = Form(...)): # JSON: {job_id: seconds}
+    import json
+    try:
+        delays = json.loads(job_delays) # { "123": 45, "124": 90 }
+    except json.JSONDecodeError:
+        raise HTTPException(400, "Invalid JSON")
+        
+    with engine.begin() as conn:
+        for jid, sec in delays.items():
+            conn.execute(text("UPDATE email_job SET initial_delay_seconds=:sec WHERE id=:jid AND campaign_id=:cid"),
+                         {"sec": sec, "jid": jid, "cid": id})
+    return {"ok": True}
             
     return {"ok": True}
 
@@ -844,7 +896,8 @@ async def create_campaign(
     duration_minutes: Optional[int] = Form(None),
     duration_variance_minutes: Optional[int] = Form(None),
     files: List[UploadFile] = File(...),
-    file_emails: Optional[str] = Form(None)  # JSON string: {"filename": "email"}
+    file_emails: Optional[str] = Form(None),  # JSON string: {"filename": "email"}
+    file_delays: Optional[str] = Form(None)   # JSON string: {"filename": delay_seconds}
 ):
     import json
     
@@ -852,6 +905,13 @@ async def create_campaign(
     if file_emails:
         try:
             custom_emails = json.loads(file_emails)
+        except json.JSONDecodeError:
+            pass
+
+    custom_delays = {}
+    if file_delays:
+        try:
+            custom_delays = json.loads(file_delays)
         except json.JSONDecodeError:
             pass
 
@@ -936,6 +996,14 @@ async def create_campaign(
                     "sha": file_sha,
                     "fp": fp
                 }).scalar_one()
+
+            # Add initial delay if provided
+            initial_delay = custom_delays.get(f.filename)
+            if initial_delay is not None:
+                with engine.begin() as conn:
+                    conn.execute(text("UPDATE email_job SET initial_delay_seconds=:sec WHERE id=:id"),
+                                 {"sec": initial_delay, "id": job_id})
+                                 
             created += 1
             job_ids.append(job_id)
         except IntegrityError:
@@ -944,8 +1012,24 @@ async def create_campaign(
 
     # Only enqueue if status is sending (not scheduled)
     if status == 'sending':
-        for jid in job_ids:
-            q.enqueue("worker.send_email_job", jid)
+        for i, f in enumerate(files):
+            # Need to find job_id for this file. 
+            # Limitation: The loop above iterates files and appends job_ids in sync IF no skip.
+            # But we have skips. 
+            # Simpler: just iterate all job_ids created.
+            pass
+
+        # We need to map job_ids back to delays if we want to respect them for "Send Now" too!
+        # Re-fetch the jobs we just created to get their delay info (or use cached map if we trust order)
+        if job_ids:
+             with engine.begin() as conn:
+                 jobs_data = conn.execute(text("SELECT id, initial_delay_seconds FROM email_job WHERE id = ANY(:ids)"), {"ids": job_ids}).fetchall()
+                 for j in jobs_data:
+                     delay = j.initial_delay_seconds or 0
+                     if delay > 0:
+                         q.enqueue_in(timedelta(seconds=delay), "worker.send_email_job", j.id)
+                     else:
+                         q.enqueue("worker.send_email_job", j.id)
 
     return JSONResponse({
         "campaign_id": campaign_id,

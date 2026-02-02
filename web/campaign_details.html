@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="pl">
+
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Mail Sender - Szczegóły Kampanii</title>
+    <link rel="icon" href="logo.png">
+
+    <!-- Fonts -->
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+
+    <link rel="stylesheet" href="style.css">
+    <link href="https://cdn.quilljs.com/1.3.6/quill.snow.css" rel="stylesheet">
+</head>
+
+<body>
+
+    <div class="app-container">
+        <app-sidebar active="dashboard"></app-sidebar>
+
+        <main class="main-content">
+            <div id="view-campaign-details">
+                <div class="flex" style="justify-content: space-between; align-items: center; margin-bottom: 1rem;">
+                    <div class="flex" style="gap:1rem; align-items:center;">
+                        <button class="btn btn-outline" onclick="window.location.href='index.html'"
+                            style="height: 40px;">← Wróć</button>
+                        <h1 style="margin: 0; line-height: 40px;">Status Zadania <span id="campaign-detail-id"
+                                style="color: var(--primary);">#</span></h1>
+                    </div>
+                    <button id="btn-refresh-campaign" class="btn btn-outline">Odśwież</button>
+                </div>
+
+                <div class="card mb-4">
+                    <h2 id="campaign-detail-subject" style="font-size: 1.25rem; margin-bottom: 0.5rem;">Draft</h2>
+                    <div id="campaign-detail-cc-container"
+                        style="margin-bottom: 0.5rem; display: none; color: var(--text-muted);">
+                        <strong>DW:</strong> <span id="campaign-detail-cc"></span>
+                    </div>
+                    <p id="campaign-detail-stats" class="text-muted">Szczegóły...</p>
+                    <hr style="margin: 1rem 0; border: 0; border-top: 1px solid #dfe6e9;">
+                    <div id="campaign-detail-body" class="ql-editor"
+                        style="padding: 0; max-height: 400px; overflow-y: auto; color: var(--text-color);"></div>
+                </div>
+
+                <div class="card">
+                    <div class="table-container">
+                        <div id="campaign-file-list-container"></div>
+                    </div>
+                </div>
+            </div>
+        </main>
+    </div>
+
+    <script src="https://cdn.quilljs.com/1.3.6/quill.js"></script>
+    <script type="module" src="./components/sidebar.js"></script>
+    <script type="module" src="./js/campaign_details.js"></script>
+</body>
+
+</html>
