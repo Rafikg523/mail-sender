@@ -870,7 +870,7 @@ def calculate_delays(
         base_seconds = int(round(interval_minutes * 60))
         
         # Validate: variance cannot be larger than interval
-        if interval_variance_seconds >= base_seconds:
+        if interval_variance_seconds > base_seconds:
             is_valid = False
             validation_error = "Wariancja jest za duża dla wybranego interwału"
         
@@ -881,7 +881,7 @@ def calculate_delays(
             else:
                 # Add variance
                 variance = random.randint(-interval_variance_seconds, interval_variance_seconds)
-                actual_seconds = max(10, base_seconds + variance)  # At least 10 seconds
+                actual_seconds = max(0, base_seconds + variance)
                 cumulative_seconds += actual_seconds
                 delays.append(cumulative_seconds)
                 
@@ -894,7 +894,7 @@ def calculate_delays(
             base_interval = total_seconds / (file_count - 1)
             
             # Validate: variance per interval cannot be larger than base interval
-            if duration_variance_seconds >= base_interval:
+            if duration_variance_seconds > base_interval:
                 is_valid = False
                 validation_error = "Wariancja jest za duża dla wybranego czasu"
             
@@ -905,7 +905,7 @@ def calculate_delays(
                 else:
                     # Add variance to each interval
                     variance = random.randint(-duration_variance_seconds, duration_variance_seconds)
-                    actual_interval = max(10, base_interval + variance)
+                    actual_interval = max(0, base_interval + variance)
                     cumulative_seconds += actual_interval
                     delays.append(int(cumulative_seconds))
         else:

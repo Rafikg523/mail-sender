@@ -4,7 +4,8 @@ import { updateScheduledBadge, fetchConfig } from './shared.js';
 let quill;
 let selectedFiles = [];
 let uploadQueue = [];
-let isUploading = false;
+let activeUploads = 0;
+const MAX_PARALLEL_UPLOADS = 3;
 let currentPresets = [];
 let modal, presetList, saveModal;
 let isActive = false;
@@ -55,7 +56,7 @@ export async function init() {
     isActive = true;
     selectedFiles = [];
     uploadQueue = [];
-    isUploading = false;
+    activeUploads = 0;
     currentPresets = [];
     quill = null;
     modal = null;
@@ -229,59 +230,63 @@ function handleFiles(files) {
 
 async function processUploadQueue() {
     if (!isActive) return;
-    if (isUploading || uploadQueue.length === 0) return;
-
-    isUploading = true;
-
-    while (uploadQueue.length > 0) {
-        if (!isActive) {
-            isUploading = false;
-            return;
-        }
+    while (activeUploads < MAX_PARALLEL_UPLOADS && uploadQueue.length > 0) {
         const fileItem = uploadQueue.shift();
+        startUpload(fileItem);
+    }
+}
 
-        fileItem.status = 'uploading';
-        fileItem.progress = 10;
+function startUpload(fileItem) {
+    if (!fileItem) return;
+    activeUploads += 1;
+
+    fileItem.status = 'uploading';
+    fileItem.progress = 10;
+    renderFileList();
+
+    uploadSingleFile(fileItem)
+        .finally(() => {
+            activeUploads = Math.max(0, activeUploads - 1);
+            renderFileList();
+            if (isActive) {
+                processUploadQueue();
+            }
+        });
+}
+
+async function uploadSingleFile(fileItem) {
+    try {
+        const formData = new FormData();
+        formData.append('file', fileItem.file);
+        formData.append('temp_id', fileItem.id);
+
+        fileItem.progress = 30;
         renderFileList();
 
-        try {
-            const formData = new FormData();
-            formData.append('file', fileItem.file);
-            formData.append('temp_id', fileItem.id);
+        const res = await fetch(`${API_URL}/pre-upload`, {
+            method: 'POST',
+            body: formData
+        });
 
-            fileItem.progress = 30;
-            renderFileList();
+        fileItem.progress = 70;
+        renderFileList();
 
-            const res = await fetch(`${API_URL}/pre-upload`, {
-                method: 'POST',
-                body: formData
-            });
-
-            fileItem.progress = 70;
-            renderFileList();
-
-            if (res.ok) {
-                const data = await res.json();
-                fileItem.email = data.email;
-                fileItem.uploadId = data.upload_id;
-                fileItem.sha256 = data.sha256;
-                fileItem.status = 'uploaded';
-                fileItem.progress = 100;
-            } else {
-                fileItem.status = 'error';
-                fileItem.progress = 0;
-            }
-        } catch (err) {
-            console.error('Upload error:', err);
+        if (res.ok) {
+            const data = await res.json();
+            fileItem.email = data.email;
+            fileItem.uploadId = data.upload_id;
+            fileItem.sha256 = data.sha256;
+            fileItem.status = 'uploaded';
+            fileItem.progress = 100;
+        } else {
             fileItem.status = 'error';
             fileItem.progress = 0;
         }
-
-        renderFileList();
-        await new Promise(resolve => setTimeout(resolve, 100));
+    } catch (err) {
+        console.error('Upload error:', err);
+        fileItem.status = 'error';
+        fileItem.progress = 0;
     }
-
-    isUploading = false;
 }
 
 // Cached delay data
