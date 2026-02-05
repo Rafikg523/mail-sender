@@ -7,24 +7,84 @@ let uploadQueue = [];
 let isUploading = false;
 let currentPresets = [];
 let modal, presetList, saveModal;
+let isActive = false;
+let cleanupTasks = [];
 
 // Inline Schedule State
 let scheduledDate = new Date();
-scheduledDate.setSeconds(0);
-scheduledDate.setMilliseconds(0);
-// Default to tomorrow 12:00
-scheduledDate.setDate(scheduledDate.getDate() + 1);
-scheduledDate.setHours(12, 0, 0, 0);
 
-// Init
-document.addEventListener("DOMContentLoaded", () => {
+function resetScheduleDate() {
+    scheduledDate = new Date();
+    scheduledDate.setSeconds(0);
+    scheduledDate.setMilliseconds(0);
+    // Default to tomorrow 12:00
+    scheduledDate.setDate(scheduledDate.getDate() + 1);
+    scheduledDate.setHours(12, 0, 0, 0);
+}
+
+function addCleanup(task) {
+    cleanupTasks.push(task);
+}
+
+function addGlobalListener(target, event, handler, options) {
+    if (!target || !target.addEventListener) return;
+    target.addEventListener(event, handler, options);
+    addCleanup(() => target.removeEventListener(event, handler, options));
+}
+
+function navigateTo(url) {
+    if (window.appNavigate) {
+        window.appNavigate(url);
+        return;
+    }
+    window.location.href = url;
+}
+
+function runCleanup() {
+    cleanupTasks.forEach(task => {
+        try {
+            task();
+        } catch (err) {
+            console.error("Cleanup failed", err);
+        }
+    });
+    cleanupTasks = [];
+}
+
+export async function init() {
+    isActive = true;
+    selectedFiles = [];
+    uploadQueue = [];
+    isUploading = false;
+    currentPresets = [];
+    quill = null;
+    modal = null;
+    presetList = null;
+    saveModal = null;
+    cachedDelays = [];
+    delayFetchTimeout = null;
+    delayValidationState = {
+        isValid: true,
+        mode: null
+    };
+    resetScheduleDate();
+
     initQuill();
     setupForms();
     setupInlineSchedule();
     setupPresets();
     fetchConfig();
     updateScheduledBadge(); // still useful to show badge on nav
-});
+}
+
+export function destroy() {
+    isActive = false;
+    if (delayFetchTimeout) {
+        clearTimeout(delayFetchTimeout);
+        delayFetchTimeout = null;
+    }
+    runCleanup();
+}
 
 function initQuill() {
     quill = new Quill('#editor', {
@@ -66,10 +126,28 @@ async function saveCCHistory(emails) {
 
 /* --- Form & File Logic --- */
 
+function getFileCountLabel(count) {
+    const mod10 = count % 10;
+    const mod100 = count % 100;
+    if (count === 1) return 'plik';
+    if (mod10 >= 2 && mod10 <= 4 && !(mod100 >= 12 && mod100 <= 14)) return 'pliki';
+    return 'plików';
+}
+
+function updateFileListLabel() {
+    if (!isActive) return;
+    const label = document.getElementById("file-list-label");
+    if (!label) return;
+    const count = selectedFiles.length;
+    label.textContent = `Lista Odbiorców (${count} ${getFileCountLabel(count)})`;
+}
+
 function setupForms() {
     const fileInput = document.getElementById("file-input");
     const fileListContainer = document.getElementById("file-list-container");
     const dropArea = document.getElementById("drop-area");
+
+    updateFileListLabel();
 
     if (dropArea) {
         ['dragenter', 'dragover', 'dragleave', 'drop'].forEach(eventName => {
@@ -120,11 +198,13 @@ function setupForms() {
     window.updateFileEmail = (id, newEmail) => {
         const f = selectedFiles.find(f => f.id === id);
         if (f) f.email = newEmail;
+        applySendButtonState();
     };
 
     document.getElementById("btn-send-campaign").addEventListener("click", () => {
         submitCampaign();
     });
+
 }
 
 function handleFiles(files) {
@@ -148,11 +228,16 @@ function handleFiles(files) {
 }
 
 async function processUploadQueue() {
+    if (!isActive) return;
     if (isUploading || uploadQueue.length === 0) return;
 
     isUploading = true;
 
     while (uploadQueue.length > 0) {
+        if (!isActive) {
+            isUploading = false;
+            return;
+        }
         const fileItem = uploadQueue.shift();
 
         fileItem.status = 'uploading';
@@ -203,25 +288,218 @@ async function processUploadQueue() {
 let cachedDelays = [];
 let delayFetchTimeout = null;
 
+const UNIT_LABELS = {
+    hour: 'godz',
+    minute: 'min',
+    second: 'sek'
+};
+
+const UNIT_SECONDS = {
+    hour: 3600,
+    minute: 60,
+    second: 1
+};
+
+const INTERVAL_INPUT_CONFIG = {
+    'interval-minutes': { baseSeconds: 60, defaultUnit: 'minute', fallback: 2 },
+    'interval-variance': { baseSeconds: 1, defaultUnit: 'second', fallback: 30 },
+    'duration-minutes': { baseSeconds: 60, defaultUnit: 'minute', fallback: 40 },
+    'duration-variance': { baseSeconds: 1, defaultUnit: 'second', fallback: 30 }
+};
+
+let delayValidationState = {
+    isValid: true,
+    mode: null
+};
+
+function updateDelayValidationUI(sendMode, isValid) {
+    const intervalFields = document.getElementById('interval-fields');
+    const durationFields = document.getElementById('duration-fields');
+
+    intervalFields?.classList.remove('invalid');
+    durationFields?.classList.remove('invalid');
+
+    if (!isValid) {
+        if (sendMode === 'interval') intervalFields?.classList.add('invalid');
+        if (sendMode === 'duration') durationFields?.classList.add('invalid');
+    }
+}
+
+function setDelayValidationState(isValid, sendMode) {
+    delayValidationState.isValid = isValid;
+    delayValidationState.mode = sendMode || null;
+    updateDelayValidationUI(sendMode, isValid);
+    applySendButtonState();
+}
+
+function formatUnitValue(value) {
+    if (!Number.isFinite(value)) return '';
+    const rounded = Math.round(value);
+    if (Math.abs(value - rounded) < 1e-6) return String(rounded);
+    return value.toFixed(2).replace(/\.?0+$/, '');
+}
+
+function getCurrentUnit(input) {
+    const config = INTERVAL_INPUT_CONFIG[input.id];
+    return input.dataset.unit || config?.defaultUnit || 'minute';
+}
+
+function updateInputConstraints(input) {
+    const config = INTERVAL_INPUT_CONFIG[input.id];
+    if (!config) return;
+
+    const unit = getCurrentUnit(input);
+    input.removeAttribute('min');
+    input.removeAttribute('max');
+    input.step = unit === 'hour' ? '0.1' : '1';
+}
+
+function setUnitSelectLabel(select, unit) {
+    const label = select.querySelector('.unit-label');
+    if (label) label.textContent = UNIT_LABELS[unit] || unit;
+}
+
+function setActiveUnitOption(select, unit) {
+    select.querySelectorAll('.unit-select-option').forEach(option => {
+        option.classList.toggle('active', option.dataset.unit === unit);
+    });
+}
+
+function getBaseValueFromInput(input) {
+    const config = INTERVAL_INPUT_CONFIG[input.id];
+    if (!config) return parseInt(input.value || '0', 10);
+
+    const unit = getCurrentUnit(input);
+    const raw = parseFloat(input.value);
+    let baseValue = Number.isFinite(raw)
+        ? (raw * UNIT_SECONDS[unit]) / config.baseSeconds
+        : (config.fallback || 0);
+
+    if (config.baseSeconds !== 60) {
+        baseValue = Math.round(baseValue);
+    }
+
+    return baseValue;
+}
+
+function setDisplayValueFromBase(input, baseValue) {
+    const config = INTERVAL_INPUT_CONFIG[input.id];
+    if (!config) return;
+
+    const unit = getCurrentUnit(input);
+    const displayValue = (baseValue * config.baseSeconds) / UNIT_SECONDS[unit];
+    input.value = formatUnitValue(displayValue);
+}
+
+function syncIntervalInputValue(input) {
+    const baseValue = getBaseValueFromInput(input);
+    setDisplayValueFromBase(input, baseValue);
+    return baseValue;
+}
+
+function setupIntervalUnitSelects(onValueChange) {
+    const selects = document.querySelectorAll('.unit-select');
+    if (!selects.length) return;
+
+    const closeAll = () => {
+        selects.forEach(select => {
+            const menu = select.querySelector('.unit-select-menu');
+            const btn = select.querySelector('.unit-select-btn');
+            if (menu) menu.classList.add('hidden');
+            if (btn) btn.setAttribute('aria-expanded', 'false');
+        });
+    };
+
+    addGlobalListener(document, 'click', (event) => {
+        if (!event.target.closest('.unit-select')) closeAll();
+    });
+
+    addGlobalListener(document, 'keydown', (event) => {
+        if (event.key === 'Escape') closeAll();
+    });
+
+    selects.forEach(select => {
+        const inputId = select.dataset.input;
+        const input = document.getElementById(inputId);
+        const button = select.querySelector('.unit-select-btn');
+        const menu = select.querySelector('.unit-select-menu');
+        if (!input || !button || !menu) return;
+
+        const config = INTERVAL_INPUT_CONFIG[input.id];
+        const defaultUnit = select.dataset.defaultUnit || config?.defaultUnit || 'minute';
+        input.dataset.unit = defaultUnit;
+        updateInputConstraints(input);
+        setUnitSelectLabel(select, defaultUnit);
+        setActiveUnitOption(select, defaultUnit);
+
+        button.addEventListener('click', (event) => {
+            event.stopPropagation();
+            const isExpanded = button.getAttribute('aria-expanded') === 'true';
+            closeAll();
+            if (!isExpanded) {
+                menu.classList.remove('hidden');
+                button.setAttribute('aria-expanded', 'true');
+            }
+        });
+
+        select.querySelectorAll('.unit-select-option').forEach(option => {
+            option.addEventListener('click', (event) => {
+                event.stopPropagation();
+                const nextUnit = option.dataset.unit;
+                const baseValue = getBaseValueFromInput(input);
+                input.dataset.unit = nextUnit;
+                updateInputConstraints(input);
+                setUnitSelectLabel(select, nextUnit);
+                setActiveUnitOption(select, nextUnit);
+                setDisplayValueFromBase(input, baseValue);
+                closeAll();
+                if (onValueChange) onValueChange();
+            });
+        });
+
+        syncIntervalInputValue(input);
+    });
+}
+
+function setupIntervalInputs(onValueChange) {
+    Object.keys(INTERVAL_INPUT_CONFIG).forEach(id => {
+        const input = document.getElementById(id);
+        if (!input) return;
+        const handler = () => {
+            syncIntervalInputValue(input);
+            if (onValueChange) onValueChange();
+        };
+        input.addEventListener('change', handler);
+        input.addEventListener('blur', handler);
+    });
+}
+
+function getIntervalBaseValue(id) {
+    const input = document.getElementById(id);
+    if (!input) return INTERVAL_INPUT_CONFIG[id]?.fallback ?? 0;
+    return getBaseValueFromInput(input);
+}
+
 function requestDelayUpdate() {
     if (delayFetchTimeout) clearTimeout(delayFetchTimeout);
     delayFetchTimeout = setTimeout(fetchDelays, 150);
 }
 
 async function fetchDelays() {
+    if (!isActive) return;
     const sendMode = document.querySelector('.schedule-mode-tile.active')?.dataset.mode || 'at_once';
-    const container = document.getElementById("file-list-container");
 
     if (sendMode === 'at_once' || selectedFiles.length <= 1) {
         cachedDelays = [];
+        setDelayValidationState(true, sendMode);
         renderFileListWithDelays();
         return;
     }
 
-    const intervalMin = parseInt(document.getElementById('interval-minutes')?.value || 2);
-    const intervalVariance = parseInt(document.getElementById('interval-variance')?.value || 30);
-    const durationMin = parseInt(document.getElementById('duration-minutes')?.value || 40);
-    const durationVariance = parseInt(document.getElementById('duration-variance')?.value || 30);
+    const intervalMin = getIntervalBaseValue('interval-minutes');
+    const intervalVariance = getIntervalBaseValue('interval-variance');
+    const durationMin = getIntervalBaseValue('duration-minutes');
+    const durationVariance = getIntervalBaseValue('duration-variance');
 
     try {
         const params = new URLSearchParams({
@@ -237,11 +515,14 @@ async function fetchDelays() {
         if (res.ok) {
             const data = await res.json();
             cachedDelays = data.delays || [];
+            const isValid = data.is_valid !== false;
+            setDelayValidationState(isValid, sendMode);
             renderFileListWithDelays();
         }
     } catch (err) {
         console.error('Failed to fetch delays:', err);
         cachedDelays = [];
+        setDelayValidationState(true, sendMode);
         renderFileListWithDelays();
     }
 }
@@ -254,9 +535,13 @@ function renderFileList() {
 }
 
 function renderFileListWithDelays() {
+    if (!isActive) return;
+    updateFileListLabel();
     const container = document.getElementById("file-list-container");
+    if (!container) return;
     if (selectedFiles.length === 0) {
         container.innerHTML = "";
+        applySendButtonState();
         return;
     }
 
@@ -285,7 +570,7 @@ function renderFileListWithDelays() {
                 </div>
             </td>
             <td class="col-email">
-                <input type="email" class="file-email-input" value="${f.email}" placeholder="Email..." onchange="updateFileEmail('${f.id}', this.value)">
+                <input type="email" class="file-email-input" value="${f.email}" placeholder="Email..." oninput="updateFileEmail('${f.id}', this.value)">
             </td>
             <td class="col-action">
                 <button type="button" class="btn-icon-remove" onclick="removeFile('${f.id}')" title="Usuń plik">
@@ -320,10 +605,65 @@ function renderFileListWithDelays() {
 
     html += `</tbody></table>`;
     container.innerHTML = html;
+    applySendButtonState();
 }
 
 
 /* --- Inline Schedule Panel Logic --- */
+
+function getNowRoundedToMinute() {
+    const now = new Date();
+    now.setSeconds(0);
+    now.setMilliseconds(0);
+    return now;
+}
+
+function getScheduleDayKey(date) {
+    return `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}`;
+}
+
+function syncNowPresetState() {
+    const timeSection = document.getElementById('schedule-time-section');
+    if (!timeSection) return;
+
+    const nowBtn = timeSection.querySelector('.time-preset-btn[data-time="now"]');
+    if (!nowBtn) return;
+
+    const nowRounded = getNowRoundedToMinute();
+    const isToday = scheduledDate.getFullYear() === nowRounded.getFullYear()
+        && scheduledDate.getMonth() === nowRounded.getMonth()
+        && scheduledDate.getDate() === nowRounded.getDate();
+
+    const isNowMinute = isToday
+        && scheduledDate.getHours() === nowRounded.getHours()
+        && scheduledDate.getMinutes() === nowRounded.getMinutes();
+
+    if (!isNowMinute) return;
+
+    timeSection.querySelectorAll('.time-preset-btn').forEach(b => b.classList.remove('active'));
+    nowBtn.classList.add('active');
+}
+
+function updateInlineTimeButtonStates() {
+    const hourDownBtn = document.getElementById('inline-tp-hour-down');
+    const minuteDownBtn = document.getElementById('inline-tp-minute-down');
+    if (!hourDownBtn || !minuteDownBtn) return;
+
+    const min = getNowRoundedToMinute();
+
+    const base = new Date(scheduledDate);
+    base.setSeconds(0);
+    base.setMilliseconds(0);
+
+    const hourCandidate = new Date(base);
+    hourCandidate.setHours(hourCandidate.getHours() - 1);
+
+    const minuteCandidate = new Date(base);
+    minuteCandidate.setMinutes(minuteCandidate.getMinutes() - 1);
+
+    hourDownBtn.disabled = hourCandidate < min;
+    minuteDownBtn.disabled = minuteCandidate < min;
+}
 
 function setupInlineSchedule() {
     const applyScheduleSpacing = () => {
@@ -407,11 +747,13 @@ function setupInlineSchedule() {
         scheduledDate.setMonth(scheduledDate.getMonth() - 1);
         renderInlineCalendar();
         applyScheduleSpacing();
+        updateSendButtonLabel();
     });
     document.getElementById('inline-dp-next-month').addEventListener('click', () => {
         scheduledDate.setMonth(scheduledDate.getMonth() + 1);
         renderInlineCalendar();
         applyScheduleSpacing();
+        updateSendButtonLabel();
     });
 
     // Time Navigation
@@ -448,10 +790,8 @@ function setupInlineSchedule() {
         });
     });
 
-    // Inputs for interval
-    ['interval-minutes', 'interval-variance', 'duration-minutes', 'duration-variance'].forEach(id => {
-        document.getElementById(id).addEventListener('change', renderFileList);
-    });
+    setupIntervalUnitSelects(renderFileList);
+    setupIntervalInputs(renderFileList);
 
     applyScheduleSpacing();
     window.addEventListener('resize', applyScheduleSpacing);
@@ -459,24 +799,54 @@ function setupInlineSchedule() {
 }
 
 function adjustTime(unit, delta) {
-    document.querySelectorAll('.time-preset-btn').forEach(b => b.classList.remove('active'));
+    const min = getNowRoundedToMinute();
+    const candidate = new Date(scheduledDate);
+    candidate.setSeconds(0);
+    candidate.setMilliseconds(0);
+    if (unit === 'hour') candidate.setHours(candidate.getHours() + delta);
+    else candidate.setMinutes(candidate.getMinutes() + delta);
+    candidate.setSeconds(0);
+    candidate.setMilliseconds(0);
+
+    if (delta < 0 && candidate < min) {
+        updateSendButtonLabel();
+        return;
+    }
+
+    const timeSection = document.getElementById('schedule-time-section');
+    timeSection?.querySelectorAll('.time-preset-btn').forEach(b => b.classList.remove('active'));
+    const beforeDayKey = getScheduleDayKey(scheduledDate);
     if (unit === 'hour') {
         scheduledDate.setHours(scheduledDate.getHours() + delta);
     } else {
         scheduledDate.setMinutes(scheduledDate.getMinutes() + delta);
+    }
+    scheduledDate.setSeconds(0);
+    scheduledDate.setMilliseconds(0);
+    if (getScheduleDayKey(scheduledDate) !== beforeDayKey) {
+        renderInlineCalendar();
     }
     renderInlineTime();
     updateSendButtonLabel();
 }
 
 function setTimeInput(unit, val) {
-    document.querySelectorAll('.time-preset-btn').forEach(b => b.classList.remove('active'));
+    const timeSection = document.getElementById('schedule-time-section');
+    timeSection?.querySelectorAll('.time-preset-btn').forEach(b => b.classList.remove('active'));
     let v = parseInt(val);
     if (isNaN(v)) return;
+    const beforeDayKey = getScheduleDayKey(scheduledDate);
     if (unit === 'hour') {
+        v = Math.max(0, Math.min(23, v));
         scheduledDate.setHours(v);
     } else {
+        v = Math.max(0, Math.min(59, v));
         scheduledDate.setMinutes(v);
+    }
+    scheduledDate.setSeconds(0);
+    scheduledDate.setMilliseconds(0);
+    if (getScheduleDayKey(scheduledDate) !== beforeDayKey) {
+        renderInlineCalendar();
     }
     renderInlineTime();
     updateSendButtonLabel();
@@ -484,7 +854,8 @@ function setTimeInput(unit, val) {
 
 function selectTimePreset(btn) {
     if (!btn) return;
-    document.querySelectorAll('.time-preset-btn').forEach(b => b.classList.remove('active'));
+    const timeSection = document.getElementById('schedule-time-section');
+    timeSection?.querySelectorAll('.time-preset-btn').forEach(b => b.classList.remove('active'));
     btn.classList.add('active');
 
     const mode = btn.dataset.time;
@@ -547,6 +918,7 @@ function renderInlineCalendar() {
         d.innerText = i;
 
         const current = new Date(year, month, i);
+        const isPast = current < today;
         if (current.getTime() === new Date(scheduledDate.getFullYear(), scheduledDate.getMonth(), scheduledDate.getDate()).getTime()) {
             d.classList.add('selected');
         }
@@ -556,30 +928,101 @@ function renderInlineCalendar() {
             d.classList.add('today');
         }
 
-        d.onclick = () => {
-            scheduledDate.setFullYear(year);
-            scheduledDate.setMonth(month);
-            scheduledDate.setDate(i);
+        if (isPast) {
+            d.classList.add('disabled');
+        } else {
+            d.onclick = () => {
+                scheduledDate.setFullYear(year);
+                scheduledDate.setMonth(month);
+                scheduledDate.setDate(i);
 
-            // If selected date is NOT today, uncheck "Now"
-            const now = new Date();
-            const isToday = scheduledDate.getDate() === now.getDate() &&
-                scheduledDate.getMonth() === now.getMonth() &&
-                scheduledDate.getFullYear() === now.getFullYear();
+                // If selected date is NOT today, uncheck "Now"
+                const now = new Date();
+                const isToday = scheduledDate.getDate() === now.getDate() &&
+                    scheduledDate.getMonth() === now.getMonth() &&
+                    scheduledDate.getFullYear() === now.getFullYear();
 
-            if (!isToday) {
-                document.querySelector('.time-preset-btn[data-time="now"]')?.classList.remove('active');
-            }
+                if (!isToday) {
+                    document.getElementById('schedule-time-section')
+                        ?.querySelector('.time-preset-btn[data-time="now"]')
+                        ?.classList.remove('active');
+                }
 
-            renderInlineCalendar();
-            updateSendButtonLabel();
-        };
+                renderInlineCalendar();
+                updateSendButtonLabel();
+            };
+        }
         grid.appendChild(d);
     }
 }
 
+function isNowPresetActive() {
+    const timeSection = document.getElementById('schedule-time-section');
+    return timeSection?.querySelector('.time-preset-btn[data-time="now"]')?.classList.contains('active') ?? false;
+}
+
+function validateScheduleDateTime() {
+    const dateSection = document.getElementById('schedule-date-section');
+    const timePicker = document.querySelector('#schedule-time-section .inline-timepicker');
+
+    if (!dateSection || !timePicker) return true;
+
+    const now = new Date();
+    const nowRounded = getNowRoundedToMinute();
+    const nowPresetActive = isNowPresetActive();
+
+    let dateInvalid = false;
+    let timeInvalid = false;
+
+    if (!nowPresetActive) {
+        const selectedDay = new Date(
+            scheduledDate.getFullYear(),
+            scheduledDate.getMonth(),
+            scheduledDate.getDate()
+        );
+        const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+
+        if (selectedDay < today) {
+            dateInvalid = true;
+        } else if (selectedDay.getTime() === today.getTime() && scheduledDate < nowRounded) {
+            timeInvalid = true;
+        }
+    }
+
+    dateSection.classList.toggle('invalid', dateInvalid);
+    timePicker.classList.toggle('invalid', timeInvalid);
+
+    return !(dateInvalid || timeInvalid);
+}
+
+function isValidEmail(value) {
+    if (!value) return false;
+    const trimmed = String(value).trim();
+    if (!trimmed) return false;
+    return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed);
+}
+
+function areFileEmailsValid() {
+    return selectedFiles.every(file => isValidEmail(file.email));
+}
+
+function applySendButtonState() {
+    const btn = document.getElementById('btn-send-campaign');
+    if (!btn) return true;
+
+    const scheduleValid = validateScheduleDateTime();
+    const emailsValid = areFileEmailsValid();
+    const isValid = scheduleValid && delayValidationState.isValid && emailsValid;
+
+    btn.disabled = !isValid;
+    btn.setAttribute('aria-disabled', String(!isValid));
+
+    return isValid;
+}
+
 function updateSendButtonLabel() {
     const btn = document.getElementById('btn-send-campaign');
+    if (!btn) return;
     const now = new Date();
     // Allow small margin (e.g. 1 min) to treat as "now" if close
     if (scheduledDate <= new Date(now.getTime() + 60000)) {
@@ -589,6 +1032,10 @@ function updateSendButtonLabel() {
         btn.innerHTML = 'Zaplanuj wysyłkę';
         btn.classList.add('btn-scheduled');
     }
+
+    syncNowPresetState();
+    updateInlineTimeButtonStates();
+    applySendButtonState();
 }
 
 
@@ -626,13 +1073,13 @@ async function submitCampaign() {
     formData.append("send_mode", sendMode);
 
     if (sendMode === 'interval') {
-        const min = document.getElementById('interval-minutes').value;
-        const vari = document.getElementById('interval-variance').value;
+        const min = getIntervalBaseValue('interval-minutes');
+        const vari = getIntervalBaseValue('interval-variance');
         formData.append("interval_minutes", min);
         formData.append("interval_variance_seconds", vari);
     } else if (sendMode === 'duration') {
-        const min = document.getElementById('duration-minutes').value;
-        const vari = document.getElementById('duration-variance').value;
+        const min = getIntervalBaseValue('duration-minutes');
+        const vari = getIntervalBaseValue('duration-variance');
         formData.append("duration_minutes", min);
         formData.append("duration_variance_minutes", 0); // Assuming simplified for now or field name mismatch
         formData.append("duration_variance_seconds", vari);
@@ -668,13 +1115,12 @@ async function submitCampaign() {
         const data = await res.json();
 
         showToast("Zadanie zostało utworzone.", "success");
+        window.dispatchEvent(new CustomEvent('notifications:refresh', {
+            detail: { reason: 'campaign_created', campaignId: data.campaign_id }
+        }));
 
         // Redirect
-        if (data.status === 'scheduled') {
-            window.location.href = 'scheduled.html';
-        } else {
-            window.location.href = `campaign_details.html?id=${data.campaign_id}`;
-        }
+        navigateTo(`campaign_details.html?id=${data.campaign_id}`);
 
     } catch (err) {
         console.error(err);
@@ -696,10 +1142,10 @@ function setupPresets() {
     const closeSaveModal = document.querySelector(".close-save-modal");
     if (closeSaveModal) closeSaveModal.onclick = () => saveModal.classList.add("hidden");
 
-    window.onclick = (e) => {
+    addGlobalListener(window, 'click', (e) => {
         if (e.target == modal) modal.classList.add("hidden");
         if (e.target == saveModal) saveModal.classList.add("hidden");
-    }
+    });
 
     document.getElementById("btn-load-preset").onclick = openPresetModal;
     document.getElementById("btn-save-preset").onclick = openSaveModal;

@@ -25,7 +25,7 @@
             <div id="view-campaign-details">
                 <div class="flex" style="justify-content: space-between; align-items: center; margin-bottom: 1rem;">
                     <div class="flex" style="gap:1rem; align-items:center;">
-                        <button class="btn btn-outline" onclick="window.location.href='index.html'"
+                        <button class="btn btn-outline" onclick="window.appNavigate('index.html')"
                             style="height: 40px;">← Wróć</button>
                         <h1 style="margin: 0; line-height: 40px;">Status Zadania <span id="campaign-detail-id"
                                 style="color: var(--primary);">#</span></h1>
@@ -40,6 +40,13 @@
                         <strong>DW:</strong> <span id="campaign-detail-cc"></span>
                     </div>
                     <p id="campaign-detail-stats" class="text-muted">Szczegóły...</p>
+                    <div class="flex"
+                        style="justify-content: flex-end; gap: 0.5rem; margin-top: 0.75rem; flex-wrap: wrap;">
+                        <button id="btn-pause-campaign" class="btn btn-outline hidden">Pauza</button>
+                        <button id="btn-resume-campaign" class="btn btn-outline hidden">Wznów</button>
+                        <button id="btn-edit-scheduled" class="btn btn-outline hidden">Edytuj</button>
+                        <button id="btn-cancel-campaign" class="btn btn-outline warning">Anuluj</button>
+                    </div>
                     <hr style="margin: 1rem 0; border: 0; border-top: 1px solid #dfe6e9;">
                     <div id="campaign-detail-body" class="ql-editor"
                         style="padding: 0; max-height: 400px; overflow-y: auto; color: var(--text-color);"></div>
@@ -56,7 +63,7 @@
 
     <script src="https://cdn.quilljs.com/1.3.6/quill.js"></script>
     <script type="module" src="./components/sidebar.js"></script>
-    <script type="module" src="./js/campaign_details.js"></script>
+    <script type="module" src="./js/router.js"></script>
 </body>
 
 </html>

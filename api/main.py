@@ -1,29 +1,36 @@
 import os
 import re
+import json
+import asyncio
 import hashlib
-import threading
 import time
 import logging
 from datetime import datetime, timedelta, timezone
-from typing import Optional, List
+from typing import Optional, List, Dict, Any
 
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, FileResponse
+from fastapi.responses import JSONResponse, FileResponse, StreamingResponse
 from sqlalchemy import create_engine, text
 from sqlalchemy.exc import IntegrityError
 from redis import Redis
-from rq import Queue
 
 DATABASE_URL = os.environ["DATABASE_URL"]
 REDIS_URL = os.environ["REDIS_URL"]
 UPLOAD_DIR = os.environ.get("UPLOAD_DIR", "/data/uploads")
 DOMAIN = os.environ.get("DOMAIN", "gmail.com")
 RETENTION_DAYS = int(os.environ.get("RETENTION_DAYS", 30))
+MAX_FILE_SIZE_MB = int(os.environ.get("MAX_FILE_SIZE_MB", "25"))
+MAX_FILE_SIZE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024
 
 engine = create_engine(DATABASE_URL, pool_pre_ping=True)
-redis_conn = Redis.from_url(REDIS_URL)
-q = Queue("mail", connection=redis_conn)
+redis_conn = Redis.from_url(REDIS_URL, decode_responses=True)
+
+DEFAULT_DELAY_SECONDS = int(os.environ.get("DEFAULT_DELAY_SECONDS", "0"))
+DEFAULT_DELAY_VARIANCE_SECONDS = int(os.environ.get("DEFAULT_DELAY_VARIANCE_SECONDS", "0"))
+MAX_RETRIES = int(os.environ.get("MAX_RETRIES", "3"))
+RETRY_BASE_SECONDS = int(os.environ.get("RETRY_BASE_SECONDS", "30"))
+RETRY_MAX_SECONDS = int(os.environ.get("RETRY_MAX_SECONDS", "300"))
 
 app = FastAPI()
 
@@ -34,6 +41,131 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+def now_ms() -> int:
+    return int(time.time() * 1000)
+
+def campaign_queue_key(campaign_id: int) -> str:
+    return f"campaign:{campaign_id}:queue"
+
+def campaign_state_key(campaign_id: int) -> str:
+    return f"campaign:{campaign_id}:state"
+
+def campaign_events_key(campaign_id: int) -> str:
+    return f"campaign:{campaign_id}:events"
+
+def schedule_zset_key() -> str:
+    return "campaigns:schedule"
+
+def emit_event(campaign_id: int, event_type: str, email_id: Optional[int] = None, payload: Optional[Dict[str, Any]] = None) -> None:
+    fields: Dict[str, str] = {
+        "ts": str(now_ms()),
+        "type": event_type,
+        "campaign_id": str(campaign_id),
+    }
+    if email_id is not None:
+        fields["email_id"] = str(email_id)
+    if payload is not None:
+        fields["payload"] = json.dumps(payload, ensure_ascii=False)
+    redis_conn.xadd(campaign_events_key(campaign_id), fields)
+
+def init_campaign_state(
+    campaign_id: int,
+    status: str,
+    total_count: int,
+    sent_count: int = 0,
+    fail_count: int = 0,
+    phase: str = "idle",
+    current_email_id: Optional[int] = None,
+    wait_until_ts: int = 0,
+    last_error: Optional[str] = None,
+) -> Dict[str, str]:
+    state = {
+        "status": status,
+        "phase": phase,
+        "current_email_id": str(current_email_id or ""),
+        "wait_until_ts": str(wait_until_ts),
+        "sent_count": str(sent_count),
+        "fail_count": str(fail_count),
+        "total_count": str(total_count),
+        "last_error": last_error or "",
+    }
+    redis_conn.hset(campaign_state_key(campaign_id), mapping=state)
+    return state
+
+def get_state(campaign_id: int) -> Dict[str, str]:
+    return redis_conn.hgetall(campaign_state_key(campaign_id))
+
+def rebuild_state_from_db(campaign_id: int) -> Dict[str, str]:
+    with engine.begin() as conn:
+        campaign = conn.execute(text("""
+            SELECT status FROM campaign WHERE id=:id
+        """), {"id": campaign_id}).fetchone()
+        if not campaign:
+            raise HTTPException(404, "Nie znaleziono kampanii")
+
+        counts = conn.execute(text("""
+            SELECT
+                COUNT(*) AS total,
+                COUNT(CASE WHEN status='sent' THEN 1 END) AS sent,
+                COUNT(CASE WHEN status IN ('failed', 'cancelled') THEN 1 END) AS failed
+            FROM email_job WHERE campaign_id=:id
+        """), {"id": campaign_id}).mappings().fetchone()
+
+    return init_campaign_state(
+        campaign_id=campaign_id,
+        status=campaign.status,
+        total_count=counts["total"] or 0,
+        sent_count=counts["sent"] or 0,
+        fail_count=counts["failed"] or 0,
+    )
+
+def ensure_campaign_queue(campaign_id: int) -> None:
+    """Ensure Redis queue exists for queued jobs."""
+    queue_key = campaign_queue_key(campaign_id)
+    if redis_conn.llen(queue_key) > 0:
+        return
+    with engine.begin() as conn:
+        job_ids = conn.execute(text("""
+            SELECT id FROM email_job
+            WHERE campaign_id = :cid AND status IN ('queued', 'pending')
+            ORDER BY id
+        """), {"cid": campaign_id}).scalars().all()
+    if job_ids:
+        redis_conn.rpush(queue_key, *[str(j) for j in job_ids])
+
+def compute_delay_config(
+    total_count: int,
+    send_mode: str,
+    interval_minutes: Optional[float],
+    interval_variance_seconds: Optional[int],
+    duration_minutes: Optional[float],
+    duration_variance_minutes: Optional[int],
+    delay_seconds: Optional[int],
+    delay_variance_seconds: Optional[int],
+) -> Dict[str, int]:
+    if delay_seconds is not None:
+        return {
+            "delay_seconds": max(0, int(delay_seconds)),
+            "delay_variance_seconds": max(0, int(delay_variance_seconds or 0)),
+        }
+
+    mode = (send_mode or "at_once").lower()
+    if mode == "interval":
+        base = int(round((interval_minutes or 0) * 60))
+        variance = int(interval_variance_seconds or 0)
+        return {"delay_seconds": max(0, base), "delay_variance_seconds": max(0, variance)}
+
+    if mode == "duration":
+        total_sec = int(round((duration_minutes or 0) * 60))
+        if total_count > 1:
+            base = int(total_sec / (total_count - 1))
+        else:
+            base = 0
+        variance = int(duration_variance_minutes or 0)
+        return {"delay_seconds": max(0, base), "delay_variance_seconds": max(0, variance)}
+
+    return {"delay_seconds": 0, "delay_variance_seconds": 0}
 
 def cleanup_old_data():
     """Delete campaigns and files older than RETENTION_DAYS"""
@@ -74,6 +206,15 @@ def cleanup_old_data():
             conn.execute(text("DELETE FROM campaign WHERE id = ANY(:ids)"), {"ids": campaign_ids})
             print("Database cleanup complete.")
 
+            # Cleanup Redis keys
+            for cid in campaign_ids:
+                redis_conn.delete(
+                    campaign_queue_key(cid),
+                    campaign_state_key(cid),
+                    campaign_events_key(cid)
+                )
+            redis_conn.zrem(schedule_zset_key(), *[str(cid) for cid in campaign_ids])
+
     except Exception as e:
         print(f"Error during cleanup: {e}")
 
@@ -85,6 +226,16 @@ def init_db():
           subject TEXT NOT NULL,
           body TEXT NOT NULL,
           cc_emails TEXT,
+          status TEXT NOT NULL DEFAULT 'running',
+          scheduled_for TIMESTAMP,
+          delay_seconds INT DEFAULT 0,
+          delay_variance_seconds INT DEFAULT 0,
+          delay_override_seconds INT,
+          send_mode TEXT DEFAULT 'at_once',
+          interval_minutes DOUBLE PRECISION,
+          interval_variance_seconds INT,
+          duration_minutes DOUBLE PRECISION,
+          duration_variance_minutes INT,
           created_at TIMESTAMP NOT NULL DEFAULT NOW()
         );
         """))
@@ -96,10 +247,11 @@ def init_db():
           file_path TEXT NOT NULL,
           file_sha256 TEXT NOT NULL,
           fingerprint TEXT NOT NULL UNIQUE,
-          status TEXT NOT NULL DEFAULT 'pending',
+          status TEXT NOT NULL DEFAULT 'queued',
           attempts INT NOT NULL DEFAULT 0,
           last_error TEXT,
           smtp_message_id TEXT,
+          last_attempt_at TIMESTAMP,
           created_at TIMESTAMP NOT NULL DEFAULT NOW(),
           sent_at TIMESTAMP
         );
@@ -128,36 +280,51 @@ def on_startup():
     
     check_schema()
     cleanup_old_data()
-    # Start scheduler thread
-    start_scheduler()
+    # Scheduler runs as a separate service
 
 def check_schema():
     """Ensure additional columns exist for existing tables"""
     print("Checking schema for scheduled messages...")
     try:
         with engine.begin() as conn:
-            conn.execute(text("ALTER TABLE campaign ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'sending'"))
+            conn.execute(text("ALTER TABLE campaign ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'running'"))
             conn.execute(text("ALTER TABLE campaign ADD COLUMN IF NOT EXISTS scheduled_for TIMESTAMP"))
+            conn.execute(text("ALTER TABLE campaign ADD COLUMN IF NOT EXISTS delay_seconds INT DEFAULT 0"))
+            conn.execute(text("ALTER TABLE campaign ADD COLUMN IF NOT EXISTS delay_variance_seconds INT DEFAULT 0"))
+            conn.execute(text("ALTER TABLE campaign ADD COLUMN IF NOT EXISTS delay_override_seconds INT"))
             # New columns for send mode and intervals
             conn.execute(text("ALTER TABLE campaign ADD COLUMN IF NOT EXISTS send_mode TEXT DEFAULT 'at_once'"))
-            conn.execute(text("ALTER TABLE campaign ADD COLUMN IF NOT EXISTS interval_minutes INT"))
+            conn.execute(text("ALTER TABLE campaign ADD COLUMN IF NOT EXISTS interval_minutes DOUBLE PRECISION"))
             conn.execute(text("ALTER TABLE campaign ADD COLUMN IF NOT EXISTS interval_variance_seconds INT"))
-            conn.execute(text("ALTER TABLE campaign ADD COLUMN IF NOT EXISTS duration_minutes INT"))
+            conn.execute(text("ALTER TABLE campaign ADD COLUMN IF NOT EXISTS duration_minutes DOUBLE PRECISION"))
             conn.execute(text("ALTER TABLE campaign ADD COLUMN IF NOT EXISTS duration_variance_minutes INT"))
+            conn.execute(text("""
+                ALTER TABLE campaign
+                ALTER COLUMN interval_minutes TYPE DOUBLE PRECISION
+                USING interval_minutes::double precision
+            """))
+            conn.execute(text("""
+                ALTER TABLE campaign
+                ALTER COLUMN duration_minutes TYPE DOUBLE PRECISION
+                USING duration_minutes::double precision
+            """))
             # Column for individual job send times
             conn.execute(text("ALTER TABLE email_job ADD COLUMN IF NOT EXISTS scheduled_send_at TIMESTAMP"))
             # Column for initial calculated delay (WYSIWYG scheduling)
             conn.execute(text("ALTER TABLE email_job ADD COLUMN IF NOT EXISTS initial_delay_seconds INT"))
+            conn.execute(text("ALTER TABLE email_job ADD COLUMN IF NOT EXISTS last_attempt_at TIMESTAMP"))
+            conn.execute(text("ALTER TABLE email_job ALTER COLUMN status SET DEFAULT 'queued'"))
+            conn.execute(text("UPDATE email_job SET status='queued' WHERE status='pending'"))
+            conn.execute(text("UPDATE campaign SET status='running' WHERE status IN ('sending', 'processing')"))
     except Exception as e:
         print(f"Schema update error (ignored if matches): {e}")
 
-def start_scheduler():
-    t = threading.Thread(target=schedule_loop, daemon=True)
-    t.start()
 
 def parse_to_naive_utc(date_str: str) -> datetime:
     """Parses ISO date string and converts to naive UTC datetime (for DB)"""
     try:
+        if date_str.endswith("Z"):
+            date_str = date_str[:-1] + "+00:00"
         dt = datetime.fromisoformat(date_str)
         # If naive, assume it's already what user meant (or maybe local? risky).
         # Assuming frontend sends valid ISO with TZ or UTC Z.
@@ -233,7 +400,8 @@ def get_campaign(campaign_id: int):
         c = conn.execute(text("""
             SELECT id, subject, body, cc_emails, created_at, scheduled_for, status,
                    send_mode, interval_minutes, interval_variance_seconds,
-                   duration_minutes, duration_variance_minutes
+                   duration_minutes, duration_variance_minutes,
+                   delay_seconds, delay_variance_seconds, delay_override_seconds
             FROM campaign WHERE id=:id
         """), {"id": campaign_id}).fetchone()
         if not c:
@@ -262,10 +430,99 @@ def get_campaign(campaign_id: int):
                 "interval_minutes": c.interval_minutes,
                 "interval_variance_seconds": c.interval_variance_seconds,
                 "duration_minutes": c.duration_minutes,
-                "duration_variance_minutes": c.duration_variance_minutes
+                "duration_variance_minutes": c.duration_variance_minutes,
+                "delay_seconds": c.delay_seconds,
+                "delay_variance_seconds": c.delay_variance_seconds,
+                "delay_override_seconds": c.delay_override_seconds
             },
             "jobs": jobs_list
         }
+
+@app.get("/api/campaigns/{campaign_id}/state")
+def get_campaign_state(campaign_id: int):
+    state = get_state(campaign_id)
+    if not state:
+        state = rebuild_state_from_db(campaign_id)
+    return {**state, "server_now_ms": str(now_ms())}
+
+@app.get("/api/countdown")
+def get_countdown(campaign_id: int):
+    state = get_state(campaign_id)
+    if not state:
+        state = rebuild_state_from_db(campaign_id)
+
+    server_now = now_ms()
+    ends_at = int(state.get("wait_until_ts") or 0)
+    status = state.get("status") or "unknown"
+
+    if ends_at <= server_now:
+        if status in ("done", "cancelled"):
+            status = "ended"
+        else:
+            status = "idle"
+
+    return {
+        "endsAt": ends_at,
+        "serverNow": server_now,
+        "status": status
+    }
+
+@app.get("/api/campaigns/{campaign_id}/events")
+async def stream_campaign_events(campaign_id: int, request: Request):
+    # Ensure campaign exists
+    with engine.begin() as conn:
+        exists = conn.execute(text("SELECT 1 FROM campaign WHERE id=:id"), {"id": campaign_id}).fetchone()
+        if not exists:
+            raise HTTPException(404, "Nie znaleziono kampanii")
+
+    stream_key = campaign_events_key(campaign_id)
+    last_id = request.headers.get("Last-Event-ID") or "0-0"
+
+    async def event_generator():
+        nonlocal last_id
+        # Send last 50 events as backlog (offload blocking call)
+        backlog = await asyncio.to_thread(redis_conn.xrevrange, stream_key, "+", "-", 50)
+        for event_id, data in reversed(backlog):
+            payload = data.get("payload")
+            event_type = data.get("type", "event")
+            event_data = {
+                "id": event_id,
+                "ts": data.get("ts"),
+                "type": event_type,
+                "campaign_id": data.get("campaign_id"),
+                "email_id": data.get("email_id") or None,
+                "payload": json.loads(payload) if payload else None,
+            }
+            last_id = event_id
+            yield f"id: {event_id}\ndata: {json.dumps(event_data, ensure_ascii=False)}\n\n"
+
+        while True:
+            if await request.is_disconnected():
+                break
+            results = await asyncio.to_thread(redis_conn.xread, {stream_key: last_id}, count=50, block=5000)
+            if not results:
+                await asyncio.sleep(0.01)
+                continue
+            for _, entries in results:
+                for event_id, data in entries:
+                    payload = data.get("payload")
+                    event_type = data.get("type", "event")
+                    event_data = {
+                        "id": event_id,
+                        "ts": data.get("ts"),
+                        "type": event_type,
+                        "campaign_id": data.get("campaign_id"),
+                        "email_id": data.get("email_id") or None,
+                        "payload": json.loads(payload) if payload else None,
+                    }
+                    last_id = event_id
+                    yield f"id: {event_id}\ndata: {json.dumps(event_data, ensure_ascii=False)}\n\n"
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "Connection": "keep-alive"}
+    )
 
 @app.get("/api/scheduled")
 def list_scheduled():
@@ -289,132 +546,24 @@ def list_scheduled():
             
         return results
 
-def schedule_loop():
-    print("Scheduler thread started...")
-    import random
-    
-    while True:
-        try:
-            with engine.begin() as conn:
-                now = datetime.now(timezone.utc).replace(tzinfo=None)
-                
-                # Find campaigns that are 'scheduled' and scheduled_for <= NOW()
-                rows = conn.execute(text("""
-                    SELECT id, send_mode, interval_minutes, interval_variance_seconds,
-                           duration_minutes, duration_variance_minutes
-                    FROM campaign 
-                    WHERE status = 'scheduled' AND scheduled_for <= :now
-                """), {"now": now}).fetchall()
-                
-                for row in rows:
-                    campaign_id = row.id
-                    send_mode = row.send_mode or 'at_once'
-                    print(f"Executing scheduled campaign {campaign_id} with mode {send_mode}...")
-                    
-                    conn.execute(text("UPDATE campaign SET status='sending' WHERE id=:id"), {"id": campaign_id})
-                    
-                    jobs = conn.execute(text("""
-                        SELECT id FROM email_job 
-                        WHERE campaign_id=:id AND status='pending'
-                        ORDER BY id
-                    """), {"id": campaign_id}).fetchall()
-                    
-                    if send_mode == 'at_once':
-                        # Enqueue all jobs immediately
-                        for job in jobs:
-                            q.enqueue("worker.send_email_job", job.id)
-                    
-                            q.enqueue_in(timedelta(seconds=delay_seconds), "worker.send_email_job", job.id)
-                    
-                    elif send_mode == 'duration':
-                        # Spread evenly over duration with variance
-                        duration_min = row.duration_minutes or 40
-                        variance_min = row.duration_variance_minutes or 2
-                        total_duration_sec = duration_min * 60
-                        
-                        if len(jobs) > 1:
-                            base_interval = total_duration_sec / (len(jobs) - 1)
-                        else:
-                            base_interval = 0
-                        
-                        for i, job in enumerate(jobs):
-                            # Check if we have a preserved calculation from frontend (WYSIWYG)
-                            # We need to fetch initial_delay_seconds from DB first
-                            # The 'jobs' query above only fetched 'id'. Let's fetch delay too.
-                            pass # handled via job_data mapping below
-
-                    # Re-fetch jobs with delay info to be sure we have it
-                    # (Optimizing: could have selected it in the first place)
-                    jobs_data = conn.execute(text("""
-                        SELECT id, initial_delay_seconds FROM email_job 
-                        WHERE campaign_id=:id AND status='pending'
-                        ORDER BY id
-                    """), {"id": campaign_id}).fetchall()
-
-                    # Create a map for quick lookup
-                    job_delays_map = {j.id: j.initial_delay_seconds for j in jobs_data}
-
-                    # Determine execution plan
-                    for i, job in enumerate(jobs):
-                        jid = job.id
-                        stored_delay = job_delays_map.get(jid)
-                        
-                        delay_seconds = 0
-                        
-                        if stored_delay is not None:
-                            # USE STORED DELAY (WYSIWYG)
-                            delay_seconds = stored_delay
-                        else:
-                            # Fallback to RE-CALCULATION (Old behavior)
-                            if send_mode == 'interval':
-                                interval_min = row.interval_minutes or 2
-                                variance_sec = row.interval_variance_seconds or 30
-                                base = i * interval_min * 60
-                                variance = random.randint(-variance_sec, variance_sec)
-                                delay_seconds = max(0, base + variance)
-                                
-                            elif send_mode == 'duration':
-                                duration_min = row.duration_minutes or 40
-                                variance_min = row.duration_variance_minutes or 2
-                                total_sec = duration_min * 60
-                                if len(jobs) > 1:
-                                    base_interval = total_sec / (len(jobs) - 1)
-                                else:
-                                    base_interval = 0
-                                
-                                base = int(i * base_interval)
-                                variance_sec = variance_min * 60 # Variance is in minutes? No, UI says variance (min/sec?)
-                                # Backend logic for duration was: duration_variance_minutes.
-                                # Let's assume the previous logic was correct for variance units.
-                                variance = random.randint(-variance_sec, variance_sec)
-                                delay_seconds = max(0, base + variance)
-                            
-                            else: # at_once
-                                delay_seconds = 0
-
-                        # Execute
-                        send_at = now + timedelta(seconds=delay_seconds)
-                        conn.execute(text("""
-                            UPDATE email_job SET scheduled_send_at=:sat WHERE id=:id
-                        """), {"sat": send_at, "id": jid})
-                        
-                        if delay_seconds > 0:
-                            q.enqueue_in(timedelta(seconds=delay_seconds), "worker.send_email_job", jid)
-                        else:
-                            q.enqueue("worker.send_email_job", jid)
-                        
-            time.sleep(60)
-        except Exception as e:
-            print(f"Scheduler error: {e}")
-            time.sleep(60)
-
+@app.get("/api/scheduler/jobs")
+def scheduler_jobs():
+    # Backwards-compatible alias
+    return list_scheduled()
 
 @app.put("/api/jobs/{id}")
 def update_email_job(id: int, to_email: str = Form(None)):
     with engine.begin() as conn:
-        job = conn.execute(text("SELECT id FROM email_job WHERE id=:id"), {"id": id}).fetchone()
+        job = conn.execute(text("""
+            SELECT j.id, c.status
+            FROM email_job j
+            JOIN campaign c ON c.id = j.campaign_id
+            WHERE j.id=:id
+        """), {"id": id}).mappings().fetchone()
         if not job:
             raise HTTPException(404, "Job not found")
+        if job["status"] != "scheduled":
+            raise HTTPException(409, "Edycja adresatów możliwa tylko przed startem kampanii")
             
         if to_email:
              # Update fingerprint too? Technically yes, but maybe overkill for now.
@@ -495,6 +644,29 @@ def sha256_file(path: str) -> str:
             h.update(chunk)
     return h.hexdigest()
 
+async def save_upload_file_limited(upload: UploadFile, save_path: str, max_bytes: int) -> tuple[int, str]:
+    size = 0
+    h = hashlib.sha256()
+    with open(save_path, "wb") as out:
+        while True:
+            chunk = await upload.read(1024 * 1024)
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > max_bytes:
+                out.close()
+                try:
+                    os.remove(save_path)
+                except FileNotFoundError:
+                    pass
+                raise HTTPException(
+                    413,
+                    f"Plik '{upload.filename}' przekracza limit {MAX_FILE_SIZE_MB} MB",
+                )
+            h.update(chunk)
+            out.write(chunk)
+    return size, h.hexdigest()
+
 def fingerprint(to_email: str, subject: str, body: str, file_sha: str) -> str:
     h = hashlib.sha256()
     h.update(to_email.encode("utf-8"))
@@ -539,14 +711,8 @@ async def pre_upload_file(
     storage_name = f"{temp_id}{ext}"
     save_path = os.path.join(temp_dir, storage_name)
     
-    # Read file content and save
-    content = await file.read()
-    with open(save_path, "wb") as f:
-        f.write(content)
-    
-    # Calculate SHA256 for deduplication
-    import hashlib
-    file_sha = hashlib.sha256(content).hexdigest()
+    # Read file content and save with per-file limit
+    size, file_sha = await save_upload_file_limited(file, save_path, MAX_FILE_SIZE_BYTES)
     
     # Parse email from filename
     try:
@@ -558,7 +724,7 @@ async def pre_upload_file(
     return {
         "temp_id": temp_id,
         "filename": file.filename,
-        "size": len(content),
+        "size": size,
         "sha256": file_sha,
         "email": email,
         "path": save_path
@@ -569,9 +735,9 @@ async def pre_upload_file(
 def calculate_delays(
     file_count: int,
     send_mode: str,
-    interval_minutes: int = 2,
+    interval_minutes: float = 2,
     interval_variance_seconds: int = 30,
-    duration_minutes: int = 40,
+    duration_minutes: float = 40,
     duration_variance_seconds: int = 30
 ):
     """Calculate delay times with variance for each file"""
@@ -586,7 +752,7 @@ def calculate_delays(
         delays = [0] * file_count
     elif send_mode == 'interval':
         # Fixed interval with variance
-        base_seconds = interval_minutes * 60
+        base_seconds = int(round(interval_minutes * 60))
         
         # Validate: variance cannot be larger than interval
         if interval_variance_seconds >= base_seconds:
@@ -606,7 +772,7 @@ def calculate_delays(
                 
     elif send_mode == 'duration':
         # Spread over duration with variance
-        total_seconds = duration_minutes * 60
+        total_seconds = int(round(duration_minutes * 60))
         
         if file_count > 1:
             # Divide total time by number of intervals (file_count - 1)
@@ -719,9 +885,23 @@ def delete_campaign(id: int):
         
         # Soft delete
         conn.execute(text("UPDATE campaign SET status='cancelled' WHERE id=:id"), {"id": id})
-        # Determine if we should cancer jobs too? 
-        # Yes, mark all pending jobs as cancelled
-        conn.execute(text("UPDATE email_job SET status='cancelled' WHERE campaign_id=:id AND status='pending'"), {"id": id})
+        # Mark queued jobs as cancelled
+        conn.execute(text("""
+            UPDATE email_job
+            SET status='cancelled'
+            WHERE campaign_id=:id AND status IN ('queued', 'pending')
+        """), {"id": id})
+
+    # Update Redis state/queue
+    redis_conn.delete(campaign_queue_key(id))
+    redis_conn.hset(campaign_state_key(id), mapping={
+        "status": "cancelled",
+        "phase": "idle",
+        "current_email_id": "",
+        "wait_until_ts": "0",
+    })
+    redis_conn.zrem(schedule_zset_key(), str(id))
+    emit_event(id, "campaign_cancelled")
         
     return {"ok": True}
 
@@ -732,15 +912,29 @@ def update_campaign(
     body: str = Form(None), 
     cc_emails: str = Form(None),
     send_mode: str = Form(None),
-    interval_minutes: int = Form(None),
+    interval_minutes: float = Form(None),
     interval_variance_seconds: int = Form(None),
-    duration_minutes: int = Form(None),
-    duration_variance_minutes: int = Form(None)
+    duration_minutes: float = Form(None),
+    duration_variance_minutes: int = Form(None),
+    delay_seconds: int = Form(None),
+    delay_variance_seconds: int = Form(None)
 ):
     with engine.begin() as conn:
-        c = conn.execute(text("SELECT status FROM campaign WHERE id=:id"), {"id": id}).fetchone()
+        c = conn.execute(text("""
+            SELECT status, send_mode, interval_minutes, interval_variance_seconds,
+                   duration_minutes, duration_variance_minutes,
+                   delay_seconds, delay_variance_seconds
+            FROM campaign WHERE id=:id
+        """), {"id": id}).mappings().fetchone()
         if not c:
             raise HTTPException(404, "Kampania nie istnieje")
+
+        if c["status"] != "scheduled":
+            # Only delay override is allowed while running/paused
+            if any(v is not None for v in [subject, body, cc_emails, send_mode, interval_minutes,
+                                           interval_variance_seconds, duration_minutes, duration_variance_minutes,
+                                           delay_seconds, delay_variance_seconds]):
+                raise HTTPException(409, "Edycja treści możliwa tylko przed startem kampanii")
         
         updates = []
         params = {"id": id}
@@ -777,10 +971,46 @@ def update_campaign(
         if duration_variance_minutes is not None:
             updates.append("duration_variance_minutes=:duration_variance_minutes")
             params["duration_variance_minutes"] = duration_variance_minutes
+
+        if delay_seconds is not None:
+            updates.append("delay_seconds=:delay_seconds")
+            params["delay_seconds"] = delay_seconds
+
+        if delay_variance_seconds is not None:
+            updates.append("delay_variance_seconds=:delay_variance_seconds")
+            params["delay_variance_seconds"] = delay_variance_seconds
             
         if updates:
             sql = f"UPDATE campaign SET {', '.join(updates)} WHERE id=:id"
             conn.execute(text(sql), params)
+
+        # Recalculate delay config if delay_seconds not explicitly provided
+        if c["status"] == "scheduled":
+            total_count = conn.execute(text("SELECT COUNT(*) FROM email_job WHERE campaign_id=:id"), {"id": id}).scalar()
+            # Use updated values where provided, otherwise existing
+            effective_send_mode = send_mode or c["send_mode"] or "at_once"
+            effective_interval_minutes = interval_minutes if interval_minutes is not None else c["interval_minutes"]
+            effective_interval_variance_seconds = interval_variance_seconds if interval_variance_seconds is not None else c["interval_variance_seconds"]
+            effective_duration_minutes = duration_minutes if duration_minutes is not None else c["duration_minutes"]
+            effective_duration_variance_minutes = duration_variance_minutes if duration_variance_minutes is not None else c["duration_variance_minutes"]
+            effective_delay_seconds = delay_seconds if delay_seconds is not None else c["delay_seconds"]
+            effective_delay_variance_seconds = delay_variance_seconds if delay_variance_seconds is not None else c["delay_variance_seconds"]
+
+            delay_cfg = compute_delay_config(
+                total_count=total_count,
+                send_mode=effective_send_mode,
+                interval_minutes=effective_interval_minutes,
+                interval_variance_seconds=effective_interval_variance_seconds,
+                duration_minutes=effective_duration_minutes,
+                duration_variance_minutes=effective_duration_variance_minutes,
+                delay_seconds=effective_delay_seconds,
+                delay_variance_seconds=effective_delay_variance_seconds,
+            )
+            conn.execute(text("""
+                UPDATE campaign SET delay_seconds=:ds, delay_variance_seconds=:dvs WHERE id=:id
+            """), {"ds": delay_cfg["delay_seconds"], "dvs": delay_cfg["delay_variance_seconds"], "id": id})
+
+    return {"ok": True}
 
 @app.put("/api/campaigns/{id}/job_delays")
 def update_job_delays(id: int, job_delays: str = Form(...)): # JSON: {job_id: seconds}
@@ -791,11 +1021,12 @@ def update_job_delays(id: int, job_delays: str = Form(...)): # JSON: {job_id: se
         raise HTTPException(400, "Invalid JSON")
         
     with engine.begin() as conn:
+        status = conn.execute(text("SELECT status FROM campaign WHERE id=:id"), {"id": id}).scalar()
+        if status != "scheduled":
+            raise HTTPException(409, "Edycja opóźnień możliwa tylko przed startem kampanii")
         for jid, sec in delays.items():
             conn.execute(text("UPDATE email_job SET initial_delay_seconds=:sec WHERE id=:jid AND campaign_id=:cid"),
                          {"sec": sec, "jid": jid, "cid": id})
-    return {"ok": True}
-            
     return {"ok": True}
 
 @app.put("/api/campaigns/{id}/reschedule")
@@ -807,17 +1038,129 @@ def reschedule_campaign(id: int, start_date: str = Form(...)): # expecting ISO s
         c = conn.execute(text("SELECT status FROM campaign WHERE id=:id"), {"id": id}).fetchone()
         if not c:
             raise HTTPException(404, "Kampania nie istnieje")
-            
+        if c.status != "scheduled":
+            raise HTTPException(409, "Przesunięcie możliwe tylko przed startem kampanii")
+
         conn.execute(text("""
             UPDATE campaign SET scheduled_for=:dt, status='scheduled' WHERE id=:id
         """), {"dt": dt, "id": id})
+
+    redis_conn.zadd(schedule_zset_key(), {str(id): int(dt.replace(tzinfo=timezone.utc).timestamp() * 1000)})
+    redis_conn.hset(campaign_state_key(id), mapping={
+        "status": "scheduled",
+        "phase": "idle",
+        "wait_until_ts": "0",
+        "current_email_id": "",
+    })
+    emit_event(id, "campaign_rescheduled", payload={"start_ts": int(dt.replace(tzinfo=timezone.utc).timestamp() * 1000)})
         
+    return {"ok": True}
+
+@app.post("/api/campaigns/{id}/pause")
+def pause_campaign(id: int):
+    with engine.begin() as conn:
+        c = conn.execute(text("SELECT status FROM campaign WHERE id=:id"), {"id": id}).fetchone()
+        if not c:
+            raise HTTPException(404, "Kampania nie istnieje")
+        if c.status not in ("running", "paused", "sending", "processing"):
+            raise HTTPException(409, "Nie można wstrzymać kampanii w tym stanie")
+        conn.execute(text("UPDATE campaign SET status='paused' WHERE id=:id"), {"id": id})
+
+    redis_conn.hset(campaign_state_key(id), mapping={"status": "paused"})
+    emit_event(id, "campaign_paused")
+    return {"ok": True}
+
+@app.post("/api/campaigns/{id}/resume")
+def resume_campaign(id: int):
+    with engine.begin() as conn:
+        c = conn.execute(text("SELECT status FROM campaign WHERE id=:id"), {"id": id}).fetchone()
+        if not c:
+            raise HTTPException(404, "Kampania nie istnieje")
+        if c.status != "paused":
+            raise HTTPException(409, "Kampania nie jest wstrzymana")
+        conn.execute(text("UPDATE campaign SET status='running' WHERE id=:id"), {"id": id})
+
+    redis_conn.hset(campaign_state_key(id), mapping={"status": "running"})
+    emit_event(id, "campaign_resumed")
+    return {"ok": True}
+
+@app.put("/api/campaigns/{id}/delay")
+def update_campaign_delay(
+    id: int,
+    delay_seconds: int = Form(...),
+    delay_variance_seconds: Optional[int] = Form(None)
+):
+    delay_seconds = max(0, int(delay_seconds))
+    delay_variance_seconds = max(0, int(delay_variance_seconds or 0))
+
+    with engine.begin() as conn:
+        c = conn.execute(text("SELECT status FROM campaign WHERE id=:id"), {"id": id}).fetchone()
+        if not c:
+            raise HTTPException(404, "Kampania nie istnieje")
+
+        if c.status == "scheduled":
+            conn.execute(text("""
+                UPDATE campaign
+                SET delay_seconds=:ds, delay_variance_seconds=:dvs, delay_override_seconds=NULL
+                WHERE id=:id
+            """), {"ds": delay_seconds, "dvs": delay_variance_seconds, "id": id})
+        else:
+            conn.execute(text("""
+                UPDATE campaign
+                SET delay_override_seconds=:ds
+                WHERE id=:id
+            """), {"ds": delay_seconds, "id": id})
+
+    # Update wait_until_ts if currently waiting
+    state = get_state(id)
+    if state and state.get("phase") == "waiting":
+        wait_until = now_ms() + delay_seconds * 1000
+        redis_conn.hset(campaign_state_key(id), mapping={"wait_until_ts": str(wait_until)})
+        emit_event(id, "wait_started", payload={"wait_seconds": delay_seconds, "wait_until_ts": wait_until})
+
+    emit_event(id, "delay_updated", payload={"delay_seconds": delay_seconds, "delay_variance_seconds": delay_variance_seconds})
     return {"ok": True}
 
 @app.delete("/api/jobs/{id}")
 def delete_job(id: int):
     with engine.begin() as conn:
+        job = conn.execute(text("""
+            SELECT j.id, j.campaign_id, c.status
+            FROM email_job j
+            JOIN campaign c ON c.id = j.campaign_id
+            WHERE j.id=:id
+        """), {"id": id}).mappings().fetchone()
+        if not job:
+            raise HTTPException(404, "Nie znaleziono zadania")
+        if job["status"] != "scheduled":
+            raise HTTPException(409, "Usuwanie adresatów możliwe tylko przed startem kampanii")
+
         conn.execute(text("UPDATE email_job SET status='cancelled' WHERE id=:id"), {"id": id})
+
+    redis_conn.lrem(campaign_queue_key(job["campaign_id"]), 0, str(id))
+    with engine.begin() as conn:
+        campaign_row = conn.execute(text("""
+            SELECT send_mode, interval_minutes, interval_variance_seconds,
+                   duration_minutes, duration_variance_minutes,
+                   delay_seconds, delay_variance_seconds
+            FROM campaign WHERE id=:id
+        """), {"id": job["campaign_id"]}).mappings().fetchone()
+        total_count = conn.execute(text("SELECT COUNT(*) FROM email_job WHERE campaign_id=:id"), {"id": job["campaign_id"]}).scalar()
+        delay_cfg = compute_delay_config(
+            total_count=total_count,
+            send_mode=campaign_row["send_mode"] or "at_once",
+            interval_minutes=campaign_row["interval_minutes"],
+            interval_variance_seconds=campaign_row["interval_variance_seconds"],
+            duration_minutes=campaign_row["duration_minutes"],
+            duration_variance_minutes=campaign_row["duration_variance_minutes"],
+            delay_seconds=campaign_row["delay_seconds"],
+            delay_variance_seconds=campaign_row["delay_variance_seconds"],
+        )
+        conn.execute(text("""
+            UPDATE campaign SET delay_seconds=:ds, delay_variance_seconds=:dvs WHERE id=:id
+        """), {"ds": delay_cfg["delay_seconds"], "dvs": delay_cfg["delay_variance_seconds"], "id": job["campaign_id"]})
+    rebuild_state_from_db(job["campaign_id"])
+    emit_event(job["campaign_id"], "recipient_removed", email_id=id)
     return {"ok": True}
 
 @app.post("/api/campaigns/{id}/files")
@@ -837,15 +1180,18 @@ async def add_files_to_campaign(
 
     # Verify campaign exists
     with engine.begin() as conn:
-         c = conn.execute(text("SELECT id, subject, body FROM campaign WHERE id=:id"), {"id": id}).fetchone()
+         c = conn.execute(text("SELECT id, subject, body, status FROM campaign WHERE id=:id"), {"id": id}).fetchone()
          if not c:
              raise HTTPException(404, "Kampania nie istnieje")
+         if c.status != "scheduled":
+              raise HTTPException(409, "Dodawanie adresatów możliwe tylko przed startem kampanii")
          campaign = c
 
     campaign_dir = os.path.join(UPLOAD_DIR, str(id))
     os.makedirs(campaign_dir, exist_ok=True)
     
     added = 0
+    new_job_ids: List[int] = []
     # Process files similar to create_campaign
     for f in files:
          try:
@@ -859,29 +1205,52 @@ async def add_files_to_campaign(
                 to_email = f"{local_part}@{DOMAIN}"
             
             save_path = os.path.join(campaign_dir, f.filename)
-            content = await f.read()
-            with open(save_path, "wb") as out:
-                out.write(content)
-                
-            file_sha = sha256_file(save_path)
+            _, file_sha = await save_upload_file_limited(f, save_path, MAX_FILE_SIZE_BYTES)
             fp = fingerprint(to_email, campaign.subject, campaign.body, file_sha)
             
             with engine.begin() as conn:
-                conn.execute(text("""
+                job_id = conn.execute(text("""
                   INSERT INTO email_job(campaign_id, to_email, file_path, file_sha256, fingerprint)
                   VALUES(:cid, :to, :path, :sha, :fp)
+                  RETURNING id
                 """), {
                     "cid": id,
                     "to": to_email,
                     "path": save_path,
                     "sha": file_sha,
                     "fp": fp
-                })
+                }).scalar_one()
+                new_job_ids.append(job_id)
             added += 1
          except Exception as e:
              logging.error(f"Failed to add file {f.filename}: {e}")
              pass
              
+    if new_job_ids:
+        redis_conn.rpush(campaign_queue_key(id), *[str(j) for j in new_job_ids])
+        with engine.begin() as conn:
+            campaign_row = conn.execute(text("""
+                SELECT send_mode, interval_minutes, interval_variance_seconds,
+                       duration_minutes, duration_variance_minutes,
+                       delay_seconds, delay_variance_seconds
+                FROM campaign WHERE id=:id
+            """), {"id": id}).mappings().fetchone()
+            total_count = conn.execute(text("SELECT COUNT(*) FROM email_job WHERE campaign_id=:id"), {"id": id}).scalar()
+            delay_cfg = compute_delay_config(
+                total_count=total_count,
+                send_mode=campaign_row["send_mode"] or "at_once",
+                interval_minutes=campaign_row["interval_minutes"],
+                interval_variance_seconds=campaign_row["interval_variance_seconds"],
+                duration_minutes=campaign_row["duration_minutes"],
+                duration_variance_minutes=campaign_row["duration_variance_minutes"],
+                delay_seconds=campaign_row["delay_seconds"],
+                delay_variance_seconds=campaign_row["delay_variance_seconds"],
+            )
+            conn.execute(text("""
+                UPDATE campaign SET delay_seconds=:ds, delay_variance_seconds=:dvs WHERE id=:id
+            """), {"ds": delay_cfg["delay_seconds"], "dvs": delay_cfg["delay_variance_seconds"], "id": id})
+        rebuild_state_from_db(id)
+        emit_event(id, "recipients_added", payload={"count": len(new_job_ids)})
     return {"added": added}
 
 @app.post("/api/batches")
@@ -891,16 +1260,16 @@ async def create_campaign(
     cc_emails: Optional[str] = Form(None),
     scheduled_for: Optional[str] = Form(None),
     send_mode: Optional[str] = Form("at_once"),  # 'at_once', 'interval', 'duration'
-    interval_minutes: Optional[int] = Form(None),
+    interval_minutes: Optional[float] = Form(None),
     interval_variance_seconds: Optional[int] = Form(None),
-    duration_minutes: Optional[int] = Form(None),
+    duration_minutes: Optional[float] = Form(None),
     duration_variance_minutes: Optional[int] = Form(None),
+    delay_seconds: Optional[int] = Form(None),
+    delay_variance_seconds: Optional[int] = Form(None),
     files: List[UploadFile] = File(...),
     file_emails: Optional[str] = Form(None),  # JSON string: {"filename": "email"}
     file_delays: Optional[str] = Form(None)   # JSON string: {"filename": delay_seconds}
 ):
-    import json
-    
     custom_emails = {}
     if file_emails:
         try:
@@ -918,44 +1287,60 @@ async def create_campaign(
     if not files:
         raise HTTPException(400, "Brak plików")
 
-    # Determine status and scheduling
-    status = "sending"
     scheduled_dt = None
-    
+    status = "running"
     if scheduled_for:
         scheduled_dt = parse_to_naive_utc(scheduled_for)
-        status = "scheduled"
+        if scheduled_dt > datetime.now(timezone.utc).replace(tzinfo=None):
+            status = "scheduled"
 
     with engine.begin() as conn:
         campaign_id = conn.execute(
-            text("""INSERT INTO campaign(subject, body, cc_emails, status, scheduled_for, 
-                    send_mode, interval_minutes, interval_variance_seconds, 
-                    duration_minutes, duration_variance_minutes) 
-                    VALUES(:s, :b, :cc, :st, :dt, :sm, :im, :ivs, :dm, :dvm) RETURNING id"""),
+            text("""
+                INSERT INTO campaign(
+                    subject, body, cc_emails, status, scheduled_for,
+                    send_mode, interval_minutes, interval_variance_seconds,
+                    duration_minutes, duration_variance_minutes,
+                    delay_seconds, delay_variance_seconds
+                )
+                VALUES(
+                    :s, :b, :cc, :st, :dt,
+                    :sm, :im, :ivs,
+                    :dm, :dvm,
+                    :ds, :dvs
+                )
+                RETURNING id
+            """),
             {
-                "s": subject, "b": body, "cc": cc_emails, "st": status, "dt": scheduled_dt,
-                "sm": send_mode or "at_once", "im": interval_minutes, "ivs": interval_variance_seconds,
-                "dm": duration_minutes, "dvm": duration_variance_minutes
+                "s": subject,
+                "b": body,
+                "cc": cc_emails,
+                "st": status,
+                "dt": scheduled_dt,
+                "sm": send_mode or "at_once",
+                "im": interval_minutes,
+                "ivs": interval_variance_seconds,
+                "dm": duration_minutes,
+                "dvm": duration_variance_minutes,
+                "ds": delay_seconds,
+                "dvs": delay_variance_seconds,
             }
         ).scalar_one()
 
     campaign_dir = os.path.join(UPLOAD_DIR, str(campaign_id))
     os.makedirs(campaign_dir, exist_ok=True)
 
-
     created = 0
     skipped = 0
-    job_ids = []
+    job_ids: List[int] = []
 
     for f in files:
-        # Check if we have a custom email for this file
         custom_email = custom_emails.get(f.filename)
 
         if custom_email:
             to_email = custom_email
         else:
             try:
-                # Use new parsing logic
                 local_part = parse_filename_to_email_local_part(f.filename)
                 to_email = f"{local_part}@{DOMAIN}"
             except ValueError as e:
@@ -976,18 +1361,14 @@ async def create_campaign(
 
         save_path = os.path.join(campaign_dir, f.filename)
 
-        content = await f.read()
-        with open(save_path, "wb") as out:
-            out.write(content)
-
-        file_sha = sha256_file(save_path)
+        _, file_sha = await save_upload_file_limited(f, save_path, MAX_FILE_SIZE_BYTES)
         fp = fingerprint(to_email, subject, body, file_sha)
 
         try:
             with engine.begin() as conn:
                 job_id = conn.execute(text("""
-                  INSERT INTO email_job(campaign_id, to_email, file_path, file_sha256, fingerprint)
-                  VALUES(:cid, :to, :path, :sha, :fp)
+                  INSERT INTO email_job(campaign_id, to_email, file_path, file_sha256, fingerprint, status)
+                  VALUES(:cid, :to, :path, :sha, :fp, 'queued')
                   RETURNING id
                 """), {
                     "cid": campaign_id,
@@ -997,43 +1378,62 @@ async def create_campaign(
                     "fp": fp
                 }).scalar_one()
 
-            # Add initial delay if provided
             initial_delay = custom_delays.get(f.filename)
             if initial_delay is not None:
                 with engine.begin() as conn:
                     conn.execute(text("UPDATE email_job SET initial_delay_seconds=:sec WHERE id=:id"),
                                  {"sec": initial_delay, "id": job_id})
-                                 
+
             created += 1
             job_ids.append(job_id)
         except IntegrityError:
             skipped += 1
             continue
 
-    # Only enqueue if status is sending (not scheduled)
-    if status == 'sending':
-        for i, f in enumerate(files):
-            # Need to find job_id for this file. 
-            # Limitation: The loop above iterates files and appends job_ids in sync IF no skip.
-            # But we have skips. 
-            # Simpler: just iterate all job_ids created.
-            pass
+    # Recompute delay config if delay_seconds not explicitly provided
+    delay_cfg = compute_delay_config(
+        total_count=created if created > 0 else len(files),
+        send_mode=send_mode or "at_once",
+        interval_minutes=interval_minutes,
+        interval_variance_seconds=interval_variance_seconds,
+        duration_minutes=duration_minutes,
+        duration_variance_minutes=duration_variance_minutes,
+        delay_seconds=delay_seconds,
+        delay_variance_seconds=delay_variance_seconds,
+    )
 
-        # We need to map job_ids back to delays if we want to respect them for "Send Now" too!
-        # Re-fetch the jobs we just created to get their delay info (or use cached map if we trust order)
-        if job_ids:
-             with engine.begin() as conn:
-                 jobs_data = conn.execute(text("SELECT id, initial_delay_seconds FROM email_job WHERE id = ANY(:ids)"), {"ids": job_ids}).fetchall()
-                 for j in jobs_data:
-                     delay = j.initial_delay_seconds or 0
-                     if delay > 0:
-                         q.enqueue_in(timedelta(seconds=delay), "worker.send_email_job", j.id)
-                     else:
-                         q.enqueue("worker.send_email_job", j.id)
+    with engine.begin() as conn:
+        conn.execute(text("""
+            UPDATE campaign
+            SET delay_seconds=:ds, delay_variance_seconds=:dvs
+            WHERE id=:id
+        """), {"ds": delay_cfg["delay_seconds"], "dvs": delay_cfg["delay_variance_seconds"], "id": campaign_id})
+
+    # Redis setup
+    if job_ids:
+        redis_conn.rpush(campaign_queue_key(campaign_id), *[str(j) for j in job_ids])
+
+    total_count = created + skipped
+    state = init_campaign_state(
+        campaign_id=campaign_id,
+        status=status,
+        total_count=total_count,
+        sent_count=0,
+        fail_count=skipped,
+    )
+    emit_event(campaign_id, "campaign_created", payload={"status": status})
+
+    if status == "scheduled" and scheduled_dt:
+        start_ts = int(scheduled_dt.replace(tzinfo=timezone.utc).timestamp() * 1000)
+        redis_conn.zadd(schedule_zset_key(), {str(campaign_id): start_ts})
+        emit_event(campaign_id, "campaign_scheduled", payload={"start_ts": start_ts})
+    elif status == "running":
+        emit_event(campaign_id, "campaign_started")
 
     return JSONResponse({
         "campaign_id": campaign_id,
         "created_jobs": created,
         "skipped_jobs": skipped,
-        "status": status
+        "status": status,
+        "state": state,
     })

@@ -21,7 +21,7 @@ Nowoczesna aplikacja do masowej wysyłki maili (Cold Mailing) z obsługą załą
 - **Backend**: Python (FastAPI), SQLAlchemy, RQ (Redis Queue).
 - **Frontend**: HTML5, CSS3, Vanilla JS.
 - **Baza danych**: PostgreSQL.
-- **Kolejkowanie**: Redis.
+- **Kolejkowanie**: Redis (LIST/STREAM/ZSET).
 - **Infrastruktura**: Docker & Docker Compose.
 
 ## ⚙️ Konfiguracja
@@ -46,6 +46,13 @@ SMTP_USER=no-reply@example.com
 SMTP_PASS=change_me
 SMTP_FROM=no-reply@example.com
 SMTP_STARTTLS=1
+
+# Przerwa i retry
+DEFAULT_DELAY_SECONDS=0
+DEFAULT_DELAY_VARIANCE_SECONDS=0
+MAX_RETRIES=3
+RETRY_BASE_SECONDS=30
+RETRY_MAX_SECONDS=300
 
 # Retencja historii w dniach (domyślnie 30)
 RETENTION_DAYS=30

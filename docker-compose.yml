@@ -13,6 +13,8 @@ services:
       interval: 5s
       timeout: 3s
       retries: 20
+    ports:
+      - "5432:5432"
 
   redis:
     restart: unless-stopped
@@ -51,6 +53,17 @@ services:
         condition: service_healthy
     volumes:
       - uploads:/data/uploads
+
+  scheduler:
+    restart: unless-stopped
+    build: ./worker
+    env_file: .env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: ["python", "scheduler.py"]
 
   web:
     restart: unless-stopped

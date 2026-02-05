@@ -4,7 +4,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Mail Sender - Historia</title>
+  <title>Mail Sender - Historia wiadomości</title>
   <link rel="icon" href="logo.png">
 
   <!-- Fonts -->
@@ -64,13 +64,25 @@
               </tbody>
             </table>
           </div>
+          <div id="executed-pagination" class="table-pagination mt-4">
+            <button type="button" id="executed-page-prev" class="btn btn-outline table-pagination-btn"
+              aria-label="Poprzednia strona">‹</button>
+            <div class="table-pagination-status">
+              <span>Strona</span>
+              <input type="number" id="executed-page-input" class="table-pagination-input" min="1" step="1" value="1"
+                aria-label="Numer strony">
+              <span id="executed-page-total" aria-live="polite">z 1</span>
+            </div>
+            <button type="button" id="executed-page-next" class="btn btn-outline table-pagination-btn"
+              aria-label="Następna strona">›</button>
+          </div>
         </div>
       </div>
     </main>
   </div>
 
   <script type="module" src="./components/sidebar.js"></script>
-  <script type="module" src="./js/dashboard.js"></script>
+  <script type="module" src="./js/router.js"></script>
 </body>
 
 </html>
