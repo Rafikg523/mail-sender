@@ -6,11 +6,21 @@ import uuid
 import logging
 import mimetypes
 import smtplib
+import re
+import threading
+from html import unescape
 from email.message import EmailMessage
 from datetime import datetime, timezone
 
 from sqlalchemy import create_engine, text
 from redis import Redis
+
+from shared.utils import (
+    now_ms,
+    campaign_queue_key,
+    campaign_state_key,
+    campaign_events_key,
+)
 
 DATABASE_URL = os.environ["DATABASE_URL"]
 REDIS_URL = os.environ.get("REDIS_URL", "redis://redis:6379/0")
@@ -24,34 +34,25 @@ SMTP_STARTTLS = os.environ.get("SMTP_STARTTLS", "1") == "1"
 SMTP_DISABLED = os.environ.get("SMTP_DISABLED", "0") == "1"
 
 POLL_INTERVAL = float(os.environ.get("WORKER_POLL_INTERVAL", "0.5"))
-LOCK_TTL_MS = int(os.environ.get("WORKER_LOCK_TTL_MS", "30000"))
+LOCK_TTL_MS = int(os.environ.get("WORKER_LOCK_TTL_MS", "300000"))
 SENDING_TIMEOUT_SECONDS = int(os.environ.get("SENDING_TIMEOUT_SECONDS", "300"))
 MAX_RETRIES = int(os.environ.get("MAX_RETRIES", "3"))
 RETRY_BASE_SECONDS = int(os.environ.get("RETRY_BASE_SECONDS", "30"))
 RETRY_MAX_SECONDS = int(os.environ.get("RETRY_MAX_SECONDS", "300"))
 DEFAULT_DELAY_SECONDS = int(os.environ.get("DEFAULT_DELAY_SECONDS", "0"))
 DEFAULT_DELAY_VARIANCE_SECONDS = int(os.environ.get("DEFAULT_DELAY_VARIANCE_SECONDS", "0"))
+EVENT_STREAM_MAXLEN = int(os.environ.get("EVENT_STREAM_MAXLEN", "1000"))
+SMTP_IDLE_TIMEOUT_SECONDS = int(os.environ.get("SMTP_IDLE_TIMEOUT_SECONDS", "300"))
+MAX_ERROR_LENGTH = int(os.environ.get("MAX_ERROR_LENGTH", "1000"))
+GLOBAL_SEND_MIN_INTERVAL_MS = int(os.environ.get("GLOBAL_SEND_MIN_INTERVAL_MS", "0"))
+GLOBAL_MAX_SENDS_PER_MINUTE = int(os.environ.get("GLOBAL_MAX_SENDS_PER_MINUTE", "0"))
+GLOBAL_MAX_SENDS_PER_DAY = int(os.environ.get("GLOBAL_MAX_SENDS_PER_DAY", "0"))
+WORKER_MAX_CAMPAIGN_THREADS = int(os.environ.get("WORKER_MAX_CAMPAIGN_THREADS", "0"))
 
 engine = create_engine(DATABASE_URL, pool_pre_ping=True)
 redis_conn = Redis.from_url(REDIS_URL, decode_responses=True)
 
 logging.basicConfig(level=logging.INFO)
-
-
-def now_ms() -> int:
-    return int(time.time() * 1000)
-
-
-def campaign_queue_key(campaign_id: int) -> str:
-    return f"campaign:{campaign_id}:queue"
-
-
-def campaign_state_key(campaign_id: int) -> str:
-    return f"campaign:{campaign_id}:state"
-
-
-def campaign_events_key(campaign_id: int) -> str:
-    return f"campaign:{campaign_id}:events"
 
 def ensure_campaign_queue(campaign_id: int) -> None:
     queue_key = campaign_queue_key(campaign_id)
@@ -77,7 +78,12 @@ def emit_event(campaign_id: int, event_type: str, email_id: int | None = None, p
         fields["email_id"] = str(email_id)
     if payload is not None:
         fields["payload"] = json.dumps(payload, ensure_ascii=False)
-    redis_conn.xadd(campaign_events_key(campaign_id), fields)
+    redis_conn.xadd(
+        campaign_events_key(campaign_id),
+        fields,
+        maxlen=EVENT_STREAM_MAXLEN,
+        approximate=True,
+    )
 
 
 def rebuild_state_from_db(campaign_id: int) -> dict:
@@ -107,17 +113,75 @@ def rebuild_state_from_db(campaign_id: int) -> dict:
     return state
 
 
-def send_smtp(msg: EmailMessage):
-    if SMTP_DISABLED:
+_smtp_conn: smtplib.SMTP | None = None
+_smtp_last_used_ts: float = 0.0
+
+
+def truncate_error(message: str | None) -> str:
+    if not message:
+        return ""
+    msg = str(message)
+    if len(msg) > MAX_ERROR_LENGTH:
+        return msg[:MAX_ERROR_LENGTH]
+    return msg
+
+
+def html_to_text(html_value: str) -> str:
+    if not html_value:
+        return ""
+    text = re.sub(r"(?is)<(script|style).*?>.*?</\1>", " ", html_value)
+    text = re.sub(r"(?s)<[^>]+>", " ", text)
+    text = re.sub(r"\s+", " ", text)
+    return unescape(text).strip()
+
+
+def _close_smtp():
+    global _smtp_conn
+    if _smtp_conn is None:
         return
-    with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=30) as s:
+    try:
+        _smtp_conn.quit()
+    except Exception:
+        try:
+            _smtp_conn.close()
+        except Exception:
+            pass
+    _smtp_conn = None
+
+
+def _get_smtp_conn() -> smtplib.SMTP:
+    global _smtp_conn, _smtp_last_used_ts
+    now = time.time()
+    if _smtp_conn and (now - _smtp_last_used_ts) > SMTP_IDLE_TIMEOUT_SECONDS:
+        _close_smtp()
+    if _smtp_conn is None:
+        s = smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=30)
         s.ehlo()
         if SMTP_STARTTLS:
             s.starttls()
             s.ehlo()
         if SMTP_USER:
             s.login(SMTP_USER, SMTP_PASS)
-        s.send_message(msg)
+        _smtp_conn = s
+    else:
+        try:
+            _smtp_conn.noop()
+        except Exception:
+            _close_smtp()
+            return _get_smtp_conn()
+    _smtp_last_used_ts = now
+    return _smtp_conn
+
+
+def send_smtp(msg: EmailMessage):
+    if SMTP_DISABLED:
+        return
+    try:
+        conn = _get_smtp_conn()
+        conn.send_message(msg)
+    except Exception:
+        _close_smtp()
+        raise
 
 
 def build_message(job: dict, campaign: dict) -> EmailMessage:
@@ -127,7 +191,9 @@ def build_message(job: dict, campaign: dict) -> EmailMessage:
     msg["To"] = job["to_email"]
     if campaign.get("cc_emails"):
         msg["Cc"] = campaign["cc_emails"]
-    msg.set_content(campaign["body"], subtype="html")
+    plain_text = html_to_text(campaign["body"])
+    msg.set_content(plain_text, subtype="plain")
+    msg.add_alternative(campaign["body"], subtype="html")
 
     ctype, encoding = mimetypes.guess_type(job["file_path"])
     if not ctype:
@@ -167,6 +233,29 @@ def fetch_running_campaigns() -> list[int]:
             .scalars().all()
 
 
+def get_campaign_status(campaign_id: int) -> str:
+    with engine.begin() as conn:
+        status = conn.execute(
+            text("SELECT status FROM campaign WHERE id=:id"),
+            {"id": campaign_id},
+        ).scalar()
+    return status or ""
+
+
+def campaign_worker_loop(campaign_id: int, stop_event: threading.Event) -> None:
+    logging.info("Campaign worker started: %s", campaign_id)
+    while not stop_event.is_set():
+        try:
+            status = get_campaign_status(campaign_id)
+            if status != "running":
+                break
+            process_campaign(campaign_id)
+        except Exception as e:
+            logging.exception("Campaign worker error (%s): %s", campaign_id, e)
+        time.sleep(POLL_INTERVAL)
+    logging.info("Campaign worker stopped: %s", campaign_id)
+
+
 def compute_wait_seconds(campaign: dict) -> int:
     delay_override = campaign.get("delay_override_seconds")
     if delay_override is not None:
@@ -201,6 +290,102 @@ def compute_wait_from_initial_delays(campaign_id: int, current_job_id: int, next
         return max(0, int(next_delay) - int(current_delay))
     except (TypeError, ValueError):
         return None
+
+
+def reserve_global_send_slot() -> tuple[int, str]:
+    if SMTP_DISABLED:
+        return 0, ""
+    if (
+        GLOBAL_SEND_MIN_INTERVAL_MS <= 0
+        and GLOBAL_MAX_SENDS_PER_MINUTE <= 0
+        and GLOBAL_MAX_SENDS_PER_DAY <= 0
+    ):
+        return 0, ""
+    now_ms_val = now_ms()
+    now_s = int(time.time())
+    minute_bucket = int(now_s // 60)
+    day_bucket = int(now_s // 86400)
+    minute_ttl_ms = max(1000, (60 - (now_s % 60)) * 1000)
+    day_ttl_ms = max(1000, (86400 - (now_s % 86400)) * 1000)
+    next_key = "global:send:next_ts"
+    minute_key = f"global:send:minute:{minute_bucket}"
+    day_key = f"global:send:day:{day_bucket}"
+    lua = """
+    local next_key = KEYS[1]
+    local minute_key = KEYS[2]
+    local day_key = KEYS[3]
+    local now = tonumber(ARGV[1])
+    local interval = tonumber(ARGV[2])
+    local max_per_minute = tonumber(ARGV[3])
+    local max_per_day = tonumber(ARGV[4])
+    local minute_ttl = tonumber(ARGV[5])
+    local day_ttl = tonumber(ARGV[6])
+
+    local current = tonumber(redis.call('get', next_key) or '0')
+    if interval > 0 and current > now then
+        return {current - now, "interval"}
+    end
+
+    if max_per_minute > 0 then
+        local mcount = tonumber(redis.call('get', minute_key) or '0')
+        if mcount >= max_per_minute then
+            local ttl = tonumber(redis.call('pttl', minute_key) or '0')
+            if ttl < 0 then ttl = minute_ttl end
+            return {ttl, "per_minute"}
+        end
+    end
+
+    if max_per_day > 0 then
+        local dcount = tonumber(redis.call('get', day_key) or '0')
+        if dcount >= max_per_day then
+            local ttl = tonumber(redis.call('pttl', day_key) or '0')
+            if ttl < 0 then ttl = day_ttl end
+            return {ttl, "per_day"}
+        end
+    end
+
+    if interval > 0 then
+        local next = now + interval
+        redis.call('set', next_key, next, 'PX', interval * 2)
+    end
+    if max_per_minute > 0 then
+        local mcount = redis.call('incr', minute_key)
+        if mcount == 1 then
+            redis.call('pexpire', minute_key, minute_ttl)
+        end
+    end
+    if max_per_day > 0 then
+        local dcount = redis.call('incr', day_key)
+        if dcount == 1 then
+            redis.call('pexpire', day_key, day_ttl)
+        end
+    end
+
+    return {0, ""}
+    """
+    try:
+        result = redis_conn.eval(
+            lua,
+            3,
+            next_key,
+            minute_key,
+            day_key,
+            now_ms_val,
+            GLOBAL_SEND_MIN_INTERVAL_MS,
+            GLOBAL_MAX_SENDS_PER_MINUTE,
+            GLOBAL_MAX_SENDS_PER_DAY,
+            minute_ttl_ms,
+            day_ttl_ms,
+        )
+        if isinstance(result, (list, tuple)) and len(result) >= 2:
+            wait_ms = int(result[0] or 0)
+            reason = result[1] or ""
+        else:
+            wait_ms = int(result or 0)
+            reason = ""
+        return max(0, wait_ms), reason
+    except Exception:
+        return 0, ""
 
 
 def process_campaign(campaign_id: int) -> None:
@@ -262,6 +447,21 @@ def process_campaign(campaign_id: int) -> None:
                 redis_conn.hset(campaign_state_key(campaign_id), mapping={"status": campaign["status"]})
                 return
 
+            global_wait_ms, global_reason = reserve_global_send_slot()
+            if global_wait_ms > 0:
+                wait_until = now_ms() + global_wait_ms
+                redis_conn.hset(campaign_state_key(campaign_id), mapping={
+                    "phase": "waiting",
+                    "wait_until_ts": str(wait_until),
+                    "current_email_id": "",
+                })
+                emit_event(campaign_id, "global_wait_started", payload={
+                    "wait_seconds": int(global_wait_ms / 1000),
+                    "wait_until_ts": wait_until,
+                    "reason": global_reason,
+                })
+                return
+
             job = conn.execute(text("""
                 UPDATE email_job
                 SET status='sending', attempts=attempts+1, last_error=NULL, last_attempt_at=NOW()
@@ -314,7 +514,7 @@ def process_campaign(campaign_id: int) -> None:
             error_msg = None
         except Exception as e:
             success = False
-            error_msg = str(e)
+            error_msg = truncate_error(str(e))
 
         # Update state + queue
         state = redis_conn.hgetall(campaign_state_key(campaign_id))
@@ -412,11 +612,30 @@ def process_campaign(campaign_id: int) -> None:
 
 def main():
     logging.info("Worker started")
+    campaign_threads: dict[int, tuple[threading.Thread, threading.Event]] = {}
     while True:
         try:
-            campaign_ids = fetch_running_campaigns()
-            for cid in campaign_ids:
-                process_campaign(cid)
+            running_ids = set(fetch_running_campaigns())
+
+            for cid in running_ids:
+                if cid in campaign_threads:
+                    continue
+                if WORKER_MAX_CAMPAIGN_THREADS and len(campaign_threads) >= WORKER_MAX_CAMPAIGN_THREADS:
+                    logging.warning("Worker thread limit reached; skipping campaign %s", cid)
+                    continue
+                stop_event = threading.Event()
+                t = threading.Thread(target=campaign_worker_loop, args=(cid, stop_event), daemon=True)
+                campaign_threads[cid] = (t, stop_event)
+                t.start()
+
+            for cid in list(campaign_threads.keys()):
+                if cid not in running_ids:
+                    t, stop_event = campaign_threads.pop(cid)
+                    stop_event.set()
+
+            for cid, (t, _stop_event) in list(campaign_threads.items()):
+                if not t.is_alive():
+                    campaign_threads.pop(cid, None)
         except Exception as e:
             logging.exception("Worker loop error: %s", e)
         time.sleep(POLL_INTERVAL)

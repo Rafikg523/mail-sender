@@ -135,7 +135,7 @@ async function fetchCampaignDelays() {
             interval_minutes: campaign.interval_minutes || 2,
             interval_variance_seconds: campaign.interval_variance_seconds || 30,
             duration_minutes: campaign.duration_minutes || 40,
-            duration_variance_seconds: campaign.duration_variance_minutes ? campaign.duration_variance_minutes * 60 : 30
+            duration_variance_seconds: campaign.duration_variance_minutes || 30
         });
         const res = await fetch(`${API_URL}/calculate-delays?${params}`, { method: 'POST' });
         if (res.ok) {

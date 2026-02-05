@@ -7,36 +7,25 @@ from datetime import datetime, timezone
 from sqlalchemy import create_engine, text
 from redis import Redis
 
+from shared.utils import (
+    now_ms,
+    campaign_queue_key,
+    campaign_state_key,
+    campaign_events_key,
+    schedule_zset_key,
+)
+
 DATABASE_URL = os.environ["DATABASE_URL"]
 REDIS_URL = os.environ.get("REDIS_URL", "redis://redis:6379/0")
 
 POLL_INTERVAL = float(os.environ.get("SCHEDULER_POLL_INTERVAL", "1"))
 BATCH_SIZE = int(os.environ.get("SCHEDULER_BATCH_SIZE", "100"))
+EVENT_STREAM_MAXLEN = int(os.environ.get("EVENT_STREAM_MAXLEN", "1000"))
 
 engine = create_engine(DATABASE_URL, pool_pre_ping=True)
 redis_conn = Redis.from_url(REDIS_URL, decode_responses=True)
 
 logging.basicConfig(level=logging.INFO)
-
-
-def now_ms() -> int:
-    return int(time.time() * 1000)
-
-
-def campaign_queue_key(campaign_id: int) -> str:
-    return f"campaign:{campaign_id}:queue"
-
-
-def campaign_state_key(campaign_id: int) -> str:
-    return f"campaign:{campaign_id}:state"
-
-
-def campaign_events_key(campaign_id: int) -> str:
-    return f"campaign:{campaign_id}:events"
-
-
-def schedule_zset_key() -> str:
-    return "campaigns:schedule"
 
 
 def emit_event(campaign_id: int, event_type: str, payload: dict | None = None) -> None:
@@ -47,7 +36,12 @@ def emit_event(campaign_id: int, event_type: str, payload: dict | None = None) -
     }
     if payload is not None:
         fields["payload"] = json.dumps(payload, ensure_ascii=False)
-    redis_conn.xadd(campaign_events_key(campaign_id), fields)
+    redis_conn.xadd(
+        campaign_events_key(campaign_id),
+        fields,
+        maxlen=EVENT_STREAM_MAXLEN,
+        approximate=True,
+    )
 
 
 def ensure_campaign_queue(campaign_id: int) -> None:

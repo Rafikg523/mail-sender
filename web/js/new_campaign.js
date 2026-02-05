@@ -216,7 +216,7 @@ function handleFiles(files) {
             email: '',
             status: 'queued',
             progress: 0,
-            path: null,
+            uploadId: null,
             sha256: null
         };
         selectedFiles.push(fileItem);
@@ -263,7 +263,7 @@ async function processUploadQueue() {
             if (res.ok) {
                 const data = await res.json();
                 fileItem.email = data.email;
-                fileItem.path = data.path;
+                fileItem.uploadId = data.upload_id;
                 fileItem.sha256 = data.sha256;
                 fileItem.status = 'uploaded';
                 fileItem.progress = 100;
@@ -1012,7 +1012,8 @@ function applySendButtonState() {
 
     const scheduleValid = validateScheduleDateTime();
     const emailsValid = areFileEmailsValid();
-    const isValid = scheduleValid && delayValidationState.isValid && emailsValid;
+    const uploadsReady = selectedFiles.length > 0 && selectedFiles.every(f => f.status === 'uploaded');
+    const isValid = scheduleValid && delayValidationState.isValid && emailsValid && uploadsReady;
 
     btn.disabled = !isValid;
     btn.setAttribute('aria-disabled', String(!isValid));
@@ -1081,25 +1082,41 @@ async function submitCampaign() {
         const min = getIntervalBaseValue('duration-minutes');
         const vari = getIntervalBaseValue('duration-variance');
         formData.append("duration_minutes", min);
-        formData.append("duration_variance_minutes", 0); // Assuming simplified for now or field name mismatch
-        formData.append("duration_variance_seconds", vari);
+        formData.append("duration_variance_minutes", vari);
+    }
+
+    const notUploaded = selectedFiles.filter(f => !f.uploadId);
+    if (notUploaded.length) {
+        showToast("Poczekaj, aż pliki się wgrają.", "warning");
+        return;
     }
 
     const fileEmails = {};
     const fileDelays = {};
+    const preuploadedFiles = [];
 
     selectedFiles.forEach((f, idx) => {
-        formData.append("files", f.file);
         fileEmails[f.file.name] = f.email;
 
         // WYSIWYG Scheduling
         if (cachedDelays[idx]) {
             fileDelays[f.file.name] = cachedDelays[idx].delay_seconds;
         }
+
+        const preFile = {
+            upload_id: f.uploadId,
+            filename: f.file.name,
+            email: f.email
+        };
+        if (cachedDelays[idx]) {
+            preFile.delay_seconds = cachedDelays[idx].delay_seconds;
+        }
+        preuploadedFiles.push(preFile);
     });
 
     formData.append("file_emails", JSON.stringify(fileEmails));
     formData.append("file_delays", JSON.stringify(fileDelays));
+    formData.append("preuploaded_files", JSON.stringify(preuploadedFiles));
 
     try {
         const res = await fetch(`${API_URL}/batches`, {

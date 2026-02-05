@@ -5,6 +5,8 @@ import asyncio
 import hashlib
 import time
 import logging
+import shutil
+import bleach
 from datetime import datetime, timedelta, timezone
 from typing import Optional, List, Dict, Any
 
@@ -15,6 +17,14 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.exc import IntegrityError
 from redis import Redis
 
+from shared.utils import (
+    now_ms,
+    campaign_queue_key,
+    campaign_state_key,
+    campaign_events_key,
+    schedule_zset_key,
+)
+
 DATABASE_URL = os.environ["DATABASE_URL"]
 REDIS_URL = os.environ["REDIS_URL"]
 UPLOAD_DIR = os.environ.get("UPLOAD_DIR", "/data/uploads")
@@ -22,6 +32,9 @@ DOMAIN = os.environ.get("DOMAIN", "gmail.com")
 RETENTION_DAYS = int(os.environ.get("RETENTION_DAYS", 30))
 MAX_FILE_SIZE_MB = int(os.environ.get("MAX_FILE_SIZE_MB", "25"))
 MAX_FILE_SIZE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024
+EVENT_STREAM_MAXLEN = int(os.environ.get("EVENT_STREAM_MAXLEN", "1000"))
+TEMP_UPLOAD_RETENTION_HOURS = int(os.environ.get("TEMP_UPLOAD_RETENTION_HOURS", "24"))
+MAX_FILENAME_LENGTH = int(os.environ.get("MAX_FILENAME_LENGTH", "160"))
 
 engine = create_engine(DATABASE_URL, pool_pre_ping=True)
 redis_conn = Redis.from_url(REDIS_URL, decode_responses=True)
@@ -42,21 +55,6 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-def now_ms() -> int:
-    return int(time.time() * 1000)
-
-def campaign_queue_key(campaign_id: int) -> str:
-    return f"campaign:{campaign_id}:queue"
-
-def campaign_state_key(campaign_id: int) -> str:
-    return f"campaign:{campaign_id}:state"
-
-def campaign_events_key(campaign_id: int) -> str:
-    return f"campaign:{campaign_id}:events"
-
-def schedule_zset_key() -> str:
-    return "campaigns:schedule"
-
 def emit_event(campaign_id: int, event_type: str, email_id: Optional[int] = None, payload: Optional[Dict[str, Any]] = None) -> None:
     fields: Dict[str, str] = {
         "ts": str(now_ms()),
@@ -67,7 +65,12 @@ def emit_event(campaign_id: int, event_type: str, email_id: Optional[int] = None
         fields["email_id"] = str(email_id)
     if payload is not None:
         fields["payload"] = json.dumps(payload, ensure_ascii=False)
-    redis_conn.xadd(campaign_events_key(campaign_id), fields)
+    redis_conn.xadd(
+        campaign_events_key(campaign_id),
+        fields,
+        maxlen=EVENT_STREAM_MAXLEN,
+        approximate=True,
+    )
 
 def init_campaign_state(
     campaign_id: int,
@@ -140,7 +143,7 @@ def compute_delay_config(
     interval_minutes: Optional[float],
     interval_variance_seconds: Optional[int],
     duration_minutes: Optional[float],
-    duration_variance_minutes: Optional[int],
+    duration_variance_seconds: Optional[int],
     delay_seconds: Optional[int],
     delay_variance_seconds: Optional[int],
 ) -> Dict[str, int]:
@@ -162,10 +165,95 @@ def compute_delay_config(
             base = int(total_sec / (total_count - 1))
         else:
             base = 0
-        variance = int(duration_variance_minutes or 0)
+        variance = int(duration_variance_seconds or 0)
         return {"delay_seconds": max(0, base), "delay_variance_seconds": max(0, variance)}
 
     return {"delay_seconds": 0, "delay_variance_seconds": 0}
+
+
+ALLOWED_HTML_TAGS = [
+    "p", "br", "strong", "em", "u", "s", "a",
+    "ol", "ul", "li", "h1", "h2", "h3",
+    "blockquote", "pre", "code", "span", "div",
+]
+ALLOWED_HTML_ATTRS = {
+    "a": ["href", "title", "target", "rel"],
+    "span": ["class"],
+    "div": ["class"],
+    "p": ["class"],
+    "ol": ["class"],
+    "ul": ["class"],
+    "li": ["class"],
+    "h1": ["class"],
+    "h2": ["class"],
+    "h3": ["class"],
+    "code": ["class"],
+    "pre": ["class"],
+}
+ALLOWED_HTML_PROTOCOLS = ["http", "https", "mailto"]
+
+FILENAME_SAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
+UPLOAD_ID_RE = re.compile(r"^[A-Za-z0-9._-]{8,200}$")
+
+
+def sanitize_html(value: str) -> str:
+    return bleach.clean(
+        value or "",
+        tags=ALLOWED_HTML_TAGS,
+        attributes=ALLOWED_HTML_ATTRS,
+        protocols=ALLOWED_HTML_PROTOCOLS,
+        strip=True,
+    )
+
+
+def sanitize_filename(name: str) -> str:
+    name = os.path.basename(name or "").replace("\x00", "")
+    name = FILENAME_SAFE_RE.sub("_", name).strip("._")
+    if not name:
+        raise HTTPException(400, "Nieprawidłowa nazwa pliku")
+    if len(name) > MAX_FILENAME_LENGTH:
+        base, ext = os.path.splitext(name)
+        keep = max(1, MAX_FILENAME_LENGTH - len(ext))
+        name = f"{base[:keep]}{ext}"
+    return name
+
+
+def dedupe_path(base_dir: str, filename: str) -> tuple[str, str]:
+    safe_name = sanitize_filename(filename)
+    candidate = os.path.join(base_dir, safe_name)
+    if not os.path.exists(candidate):
+        return candidate, safe_name
+    base, ext = os.path.splitext(safe_name)
+    for i in range(1, 1000):
+        alt = f"{base}_{i}{ext}"
+        path = os.path.join(base_dir, alt)
+        if not os.path.exists(path):
+            return path, alt
+    raise HTTPException(409, "Zbyt wiele duplikatów nazw plików")
+
+
+def sanitize_upload_id(upload_id: str) -> str:
+    if not upload_id:
+        raise HTTPException(400, "Brak upload_id")
+    if not UPLOAD_ID_RE.fullmatch(upload_id):
+        raise HTTPException(400, "Nieprawidłowy upload_id")
+    return upload_id
+
+
+def cleanup_temp_uploads() -> None:
+    temp_dir = os.path.join(UPLOAD_DIR, "temp")
+    if not os.path.isdir(temp_dir):
+        return
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=TEMP_UPLOAD_RETENTION_HOURS)
+    for entry in os.scandir(temp_dir):
+        if not entry.is_file():
+            continue
+        try:
+            mtime = datetime.fromtimestamp(entry.stat().st_mtime, tz=timezone.utc)
+            if mtime < cutoff:
+                os.remove(entry.path)
+        except FileNotFoundError:
+            continue
 
 def cleanup_old_data():
     """Delete campaigns and files older than RETENTION_DAYS"""
@@ -269,6 +357,7 @@ def init_db():
 @app.on_event("startup")
 def on_startup():
     os.makedirs(UPLOAD_DIR, exist_ok=True)
+    os.makedirs(os.path.join(UPLOAD_DIR, "temp"), exist_ok=True)
     init_db()
     # Migration: Add cc_emails if missing
     try:
@@ -280,6 +369,7 @@ def on_startup():
     
     check_schema()
     cleanup_old_data()
+    cleanup_temp_uploads()
     # Scheduler runs as a separate service
 
 def check_schema():
@@ -678,6 +768,32 @@ def fingerprint(to_email: str, subject: str, body: str, file_sha: str) -> str:
     h.update(file_sha.encode("utf-8"))
     return h.hexdigest()
 
+@app.get("/api/cc-history")
+def cc_history():
+    with engine.begin() as conn:
+        rows = conn.execute(text("""
+            SELECT cc_emails
+            FROM campaign
+            WHERE cc_emails IS NOT NULL AND cc_emails <> ''
+            ORDER BY created_at DESC
+            LIMIT 200
+        """)).fetchall()
+
+    emails: List[str] = []
+    seen = set()
+    for (cc_emails,) in rows:
+        parts = re.split(r"[,\s;]+", cc_emails or "")
+        for email in parts:
+            email = email.strip()
+            if not email:
+                continue
+            if email in seen:
+                continue
+            if re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
+                seen.add(email)
+                emails.append(email)
+    return emails
+
 @app.get("/api/config")
 def get_config():
     return {"domain": DOMAIN}
@@ -705,11 +821,11 @@ async def pre_upload_file(
     
     temp_dir = os.path.join(UPLOAD_DIR, "temp")
     os.makedirs(temp_dir, exist_ok=True)
-    
-    # Generate unique storage path based on temp_id
-    ext = os.path.splitext(file.filename)[1]
-    storage_name = f"{temp_id}{ext}"
-    save_path = os.path.join(temp_dir, storage_name)
+
+    safe_name = sanitize_filename(file.filename)
+    ext = os.path.splitext(safe_name)[1]
+    upload_id = f"{uuid.uuid4().hex}{ext}"
+    save_path = os.path.join(temp_dir, upload_id)
     
     # Read file content and save with per-file limit
     size, file_sha = await save_upload_file_limited(file, save_path, MAX_FILE_SIZE_BYTES)
@@ -722,12 +838,11 @@ async def pre_upload_file(
         email = ""
     
     return {
-        "temp_id": temp_id,
-        "filename": file.filename,
+        "upload_id": upload_id,
+        "original_name": file.filename,
         "size": size,
         "sha256": file_sha,
         "email": email,
-        "path": save_path
     }
 
 # Calculate delay times for files with variance
@@ -843,7 +958,7 @@ def create_preset(p: PresetCreate):
     with engine.begin() as conn:
         conn.execute(
             text("INSERT INTO presets (name, subject, body, cc_emails) VALUES (:name, :subject, :body, :cc_emails)"),
-            {"name": p.name, "subject": p.subject, "body": p.body, "cc_emails": p.cc_emails}
+            {"name": p.name, "subject": p.subject, "body": sanitize_html(p.body), "cc_emails": p.cc_emails}
         )
     return {"ok": True}
 
@@ -916,6 +1031,7 @@ def update_campaign(
     interval_variance_seconds: int = Form(None),
     duration_minutes: float = Form(None),
     duration_variance_minutes: int = Form(None),
+    duration_variance_seconds: int = Form(None),
     delay_seconds: int = Form(None),
     delay_variance_seconds: int = Form(None)
 ):
@@ -933,7 +1049,7 @@ def update_campaign(
             # Only delay override is allowed while running/paused
             if any(v is not None for v in [subject, body, cc_emails, send_mode, interval_minutes,
                                            interval_variance_seconds, duration_minutes, duration_variance_minutes,
-                                           delay_seconds, delay_variance_seconds]):
+                                           duration_variance_seconds, delay_seconds, delay_variance_seconds]):
                 raise HTTPException(409, "Edycja treści możliwa tylko przed startem kampanii")
         
         updates = []
@@ -945,7 +1061,7 @@ def update_campaign(
             
         if body is not None:
             updates.append("body=:body")
-            params["body"] = body
+            params["body"] = sanitize_html(body)
             
         if cc_emails is not None:
             updates.append("cc_emails=:cc_emails")
@@ -968,7 +1084,10 @@ def update_campaign(
             updates.append("duration_minutes=:duration_minutes")
             params["duration_minutes"] = duration_minutes
             
-        if duration_variance_minutes is not None:
+        if duration_variance_seconds is not None:
+            updates.append("duration_variance_minutes=:duration_variance_minutes")
+            params["duration_variance_minutes"] = duration_variance_seconds
+        elif duration_variance_minutes is not None:
             updates.append("duration_variance_minutes=:duration_variance_minutes")
             params["duration_variance_minutes"] = duration_variance_minutes
 
@@ -992,7 +1111,11 @@ def update_campaign(
             effective_interval_minutes = interval_minutes if interval_minutes is not None else c["interval_minutes"]
             effective_interval_variance_seconds = interval_variance_seconds if interval_variance_seconds is not None else c["interval_variance_seconds"]
             effective_duration_minutes = duration_minutes if duration_minutes is not None else c["duration_minutes"]
-            effective_duration_variance_minutes = duration_variance_minutes if duration_variance_minutes is not None else c["duration_variance_minutes"]
+            effective_duration_variance_seconds = (
+                duration_variance_seconds
+                if duration_variance_seconds is not None
+                else (duration_variance_minutes if duration_variance_minutes is not None else c["duration_variance_minutes"])
+            )
             effective_delay_seconds = delay_seconds if delay_seconds is not None else c["delay_seconds"]
             effective_delay_variance_seconds = delay_variance_seconds if delay_variance_seconds is not None else c["delay_variance_seconds"]
 
@@ -1002,7 +1125,7 @@ def update_campaign(
                 interval_minutes=effective_interval_minutes,
                 interval_variance_seconds=effective_interval_variance_seconds,
                 duration_minutes=effective_duration_minutes,
-                duration_variance_minutes=effective_duration_variance_minutes,
+                duration_variance_seconds=effective_duration_variance_seconds,
                 delay_seconds=effective_delay_seconds,
                 delay_variance_seconds=effective_delay_variance_seconds,
             )
@@ -1152,7 +1275,7 @@ def delete_job(id: int):
             interval_minutes=campaign_row["interval_minutes"],
             interval_variance_seconds=campaign_row["interval_variance_seconds"],
             duration_minutes=campaign_row["duration_minutes"],
-            duration_variance_minutes=campaign_row["duration_variance_minutes"],
+            duration_variance_seconds=campaign_row["duration_variance_minutes"],
             delay_seconds=campaign_row["delay_seconds"],
             delay_variance_seconds=campaign_row["delay_variance_seconds"],
         )
@@ -1204,7 +1327,11 @@ async def add_files_to_campaign(
                 local_part = parse_filename_to_email_local_part(f.filename)
                 to_email = f"{local_part}@{DOMAIN}"
             
-            save_path = os.path.join(campaign_dir, f.filename)
+            try:
+                save_path, _safe_name = dedupe_path(campaign_dir, f.filename)
+            except HTTPException as e:
+                logging.error(f"Invalid filename {f.filename}: {e.detail}")
+                continue
             _, file_sha = await save_upload_file_limited(f, save_path, MAX_FILE_SIZE_BYTES)
             fp = fingerprint(to_email, campaign.subject, campaign.body, file_sha)
             
@@ -1242,7 +1369,7 @@ async def add_files_to_campaign(
                 interval_minutes=campaign_row["interval_minutes"],
                 interval_variance_seconds=campaign_row["interval_variance_seconds"],
                 duration_minutes=campaign_row["duration_minutes"],
-                duration_variance_minutes=campaign_row["duration_variance_minutes"],
+                duration_variance_seconds=campaign_row["duration_variance_minutes"],
                 delay_seconds=campaign_row["delay_seconds"],
                 delay_variance_seconds=campaign_row["delay_variance_seconds"],
             )
@@ -1264,11 +1391,13 @@ async def create_campaign(
     interval_variance_seconds: Optional[int] = Form(None),
     duration_minutes: Optional[float] = Form(None),
     duration_variance_minutes: Optional[int] = Form(None),
+    duration_variance_seconds: Optional[int] = Form(None),
     delay_seconds: Optional[int] = Form(None),
     delay_variance_seconds: Optional[int] = Form(None),
-    files: List[UploadFile] = File(...),
+    files: Optional[List[UploadFile]] = File(None),
     file_emails: Optional[str] = Form(None),  # JSON string: {"filename": "email"}
-    file_delays: Optional[str] = Form(None)   # JSON string: {"filename": delay_seconds}
+    file_delays: Optional[str] = Form(None),  # JSON string: {"filename": delay_seconds}
+    preuploaded_files: Optional[str] = Form(None)  # JSON list of {upload_id, filename, email?, delay_seconds?}
 ):
     custom_emails = {}
     if file_emails:
@@ -1284,7 +1413,17 @@ async def create_campaign(
         except json.JSONDecodeError:
             pass
 
-    if not files:
+    preuploads = []
+    if preuploaded_files:
+        try:
+            preuploads = json.loads(preuploaded_files)
+            if not isinstance(preuploads, list):
+                raise ValueError()
+        except (json.JSONDecodeError, ValueError):
+            raise HTTPException(400, "Invalid preuploaded_files")
+
+    files = files or []
+    if not files and not preuploads:
         raise HTTPException(400, "Brak plików")
 
     scheduled_dt = None
@@ -1293,6 +1432,13 @@ async def create_campaign(
         scheduled_dt = parse_to_naive_utc(scheduled_for)
         if scheduled_dt > datetime.now(timezone.utc).replace(tzinfo=None):
             status = "scheduled"
+
+    body = sanitize_html(body)
+    effective_duration_variance_seconds = (
+        duration_variance_seconds
+        if duration_variance_seconds is not None
+        else duration_variance_minutes
+    )
 
     with engine.begin() as conn:
         campaign_id = conn.execute(
@@ -1321,7 +1467,7 @@ async def create_campaign(
                 "im": interval_minutes,
                 "ivs": interval_variance_seconds,
                 "dm": duration_minutes,
-                "dvm": duration_variance_minutes,
+                "dvm": effective_duration_variance_seconds,
                 "ds": delay_seconds,
                 "dvs": delay_variance_seconds,
             }
@@ -1359,7 +1505,23 @@ async def create_campaign(
                 skipped += 1
                 continue
 
-        save_path = os.path.join(campaign_dir, f.filename)
+        try:
+            save_path, _safe_name = dedupe_path(campaign_dir, f.filename)
+        except HTTPException as e:
+            with engine.begin() as conn:
+                conn.execute(text("""
+                  INSERT INTO email_job(campaign_id, to_email, file_path, file_sha256, fingerprint, status, last_error)
+                  VALUES(:cid, :to, :fp, :sha, :finger, 'failed', :err)
+                """), {
+                    "cid": campaign_id,
+                    "to": to_email,
+                    "fp": f"invalid:{f.filename}",
+                    "sha": "invalid",
+                    "finger": hashlib.sha256(f"invalid:{campaign_id}:{f.filename}".encode()).hexdigest(),
+                    "err": str(e.detail) if isinstance(e, HTTPException) else "Invalid filename"
+                })
+            skipped += 1
+            continue
 
         _, file_sha = await save_upload_file_limited(f, save_path, MAX_FILE_SIZE_BYTES)
         fp = fingerprint(to_email, subject, body, file_sha)
@@ -1390,14 +1552,119 @@ async def create_campaign(
             skipped += 1
             continue
 
+    if preuploads:
+        temp_dir = os.path.join(UPLOAD_DIR, "temp")
+        temp_dir_abs = os.path.abspath(temp_dir)
+
+        for item in preuploads:
+            if not isinstance(item, dict):
+                raise HTTPException(400, "Invalid preuploaded_files")
+            upload_id = sanitize_upload_id(str(item.get("upload_id") or ""))
+            original_name = item.get("filename") or item.get("original_name") or upload_id
+            custom_email = item.get("email") or custom_emails.get(original_name)
+
+            if custom_email:
+                to_email = custom_email
+            else:
+                try:
+                    local_part = parse_filename_to_email_local_part(original_name)
+                    to_email = f"{local_part}@{DOMAIN}"
+                except ValueError as e:
+                    with engine.begin() as conn:
+                        conn.execute(text("""
+                          INSERT INTO email_job(campaign_id, to_email, file_path, file_sha256, fingerprint, status, last_error)
+                          VALUES(:cid, :to, :fp, :sha, :finger, 'failed', :err)
+                        """), {
+                            "cid": campaign_id,
+                            "to": "invalid",
+                            "fp": f"invalid:{original_name}",
+                            "sha": "invalid",
+                            "finger": hashlib.sha256(f"invalid:{campaign_id}:{original_name}".encode()).hexdigest(),
+                            "err": str(e)
+                        })
+                    skipped += 1
+                    temp_path = os.path.join(temp_dir, upload_id)
+                    try:
+                        if os.path.exists(temp_path):
+                            os.remove(temp_path)
+                    except FileNotFoundError:
+                        pass
+                    continue
+
+            temp_path = os.path.join(temp_dir, upload_id)
+            temp_path_abs = os.path.abspath(temp_path)
+            if not temp_path_abs.startswith(temp_dir_abs + os.sep) or not os.path.exists(temp_path):
+                raise HTTPException(400, "Nieprawidłowy plik tymczasowy")
+
+            dest_path = None
+            try:
+                dest_path, _safe_name = dedupe_path(campaign_dir, original_name)
+                file_sha = sha256_file(temp_path)
+                fp = fingerprint(to_email, subject, body, file_sha)
+                shutil.move(temp_path, dest_path)
+
+                with engine.begin() as conn:
+                    job_id = conn.execute(text("""
+                      INSERT INTO email_job(campaign_id, to_email, file_path, file_sha256, fingerprint, status)
+                      VALUES(:cid, :to, :path, :sha, :fp, 'queued')
+                      RETURNING id
+                    """), {
+                        "cid": campaign_id,
+                        "to": to_email,
+                        "path": dest_path,
+                        "sha": file_sha,
+                        "fp": fp
+                    }).scalar_one()
+
+                initial_delay = item.get("delay_seconds") if isinstance(item, dict) else None
+                if initial_delay is None:
+                    initial_delay = custom_delays.get(original_name)
+                if initial_delay is not None:
+                    with engine.begin() as conn:
+                        conn.execute(text("UPDATE email_job SET initial_delay_seconds=:sec WHERE id=:id"),
+                                     {"sec": initial_delay, "id": job_id})
+
+                created += 1
+                job_ids.append(job_id)
+            except IntegrityError:
+                skipped += 1
+                try:
+                    if dest_path and os.path.exists(dest_path):
+                        os.remove(dest_path)
+                except FileNotFoundError:
+                    pass
+                try:
+                    if os.path.exists(temp_path):
+                        os.remove(temp_path)
+                except FileNotFoundError:
+                    pass
+                continue
+            except Exception as e:
+                skipped += 1
+                try:
+                    if dest_path and os.path.exists(dest_path):
+                        os.remove(dest_path)
+                except FileNotFoundError:
+                    pass
+                try:
+                    if os.path.exists(temp_path):
+                        os.remove(temp_path)
+                except FileNotFoundError:
+                    pass
+                logging.error(f"Failed to move preupload {upload_id}: {e}")
+                continue
+
     # Recompute delay config if delay_seconds not explicitly provided
+    total_for_delay = created + skipped
+    if total_for_delay == 0:
+        total_for_delay = len(files) + len(preuploads)
     delay_cfg = compute_delay_config(
-        total_count=created if created > 0 else len(files),
+        total_count=total_for_delay,
         send_mode=send_mode or "at_once",
         interval_minutes=interval_minutes,
         interval_variance_seconds=interval_variance_seconds,
         duration_minutes=duration_minutes,
-        duration_variance_minutes=duration_variance_minutes,
+        duration_variance_seconds=effective_duration_variance_seconds,
         delay_seconds=delay_seconds,
         delay_variance_seconds=delay_variance_seconds,
     )
