@@ -1,21 +1,4 @@
 services:
-  postgres:
-    restart: unless-stopped
-    image: postgres:16-alpine
-    environment:
-      POSTGRES_DB: ${POSTGRES_DB}
-      POSTGRES_USER: ${POSTGRES_USER}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
-    volumes:
-      - pgdata:/var/lib/postgresql/data
-    healthcheck:
-      test: [ "CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}" ]
-      interval: 5s
-      timeout: 3s
-      retries: 20
-    ports:
-      - "5432:5432"
-
   redis:
     restart: unless-stopped
     image: redis:7-alpine
@@ -27,22 +10,27 @@ services:
       interval: 5s
       timeout: 3s
       retries: 20
+    networks:
+      - db
 
   api:
+    container_name: dev-mail-sender-api
     restart: unless-stopped
     build:
       context: .
       dockerfile: api/Dockerfile
     env_file: .env
     depends_on:
-      postgres:
-        condition: service_healthy
       redis:
         condition: service_healthy
     volumes:
       - uploads:/data/uploads
     ports:
-      - "127.0.0.1:8080:8080"
+      - "8083:8080"
+    networks:
+      - app
+      - db
+      - proxy_dev
 
   worker:
     restart: unless-stopped
@@ -51,12 +39,12 @@ services:
       dockerfile: worker/Dockerfile
     env_file: .env
     depends_on:
-      postgres:
-        condition: service_healthy
       redis:
         condition: service_healthy
     volumes:
       - uploads:/data/uploads
+    networks:
+      - db
 
   scheduler:
     restart: unless-stopped
@@ -65,11 +53,11 @@ services:
       dockerfile: worker/Dockerfile
     env_file: .env
     depends_on:
-      postgres:
-        condition: service_healthy
       redis:
         condition: service_healthy
     command: ["python", "scheduler.py"]
+    networks:
+      - db
 
   web:
     restart: unless-stopped
@@ -77,9 +65,18 @@ services:
     depends_on:
       - api
     ports:
-      - "127.0.0.1:8081:80"
+      - "8082:80"
+    networks:
+      - app
+      - proxy_dev
 
 volumes:
-  pgdata:
   redisdata:
   uploads:
+
+networks:
+  app:
+  db:
+    external: true
+  proxy_dev:
+    external: true
