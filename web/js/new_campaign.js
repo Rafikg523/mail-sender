@@ -673,75 +673,12 @@ function updateInlineTimeButtonStates() {
 function setupInlineSchedule() {
     const applyScheduleSpacing = () => {
         const card = document.querySelector('#view-new-campaign .schedule-panel-card');
-        const content = document.querySelector('#view-new-campaign .schedule-panel-content');
         const modeSection = document.querySelector('#view-new-campaign .schedule-mode-section');
-        const actions = document.querySelector('#view-new-campaign .schedule-panel-actions');
-        const intervalFields = document.getElementById('interval-fields');
-        const durationFields = document.getElementById('duration-fields');
-        if (!card || !content || !modeSection || !actions || !intervalFields || !durationFields) return;
+        if (!card || !modeSection) return;
 
-        const intervalHidden = intervalFields.classList.contains('hidden');
-        const durationHidden = durationFields.classList.contains('hidden');
-        const previousVisibility = card.style.visibility;
-        card.style.visibility = 'hidden';
-
-        const setFieldsVisible = (showInterval) => {
-            intervalFields.classList.toggle('hidden', !showInterval);
-            durationFields.classList.toggle('hidden', showInterval);
-        };
-
-        card.style.setProperty('--schedule-gap', '0px');
+        // Keep fixed spacing across all breakpoints.
+        card.style.setProperty('--schedule-gap', '0.75rem');
         modeSection.style.minHeight = '';
-
-        setFieldsVisible(true);
-        const intervalHeight = modeSection.offsetHeight;
-
-        setFieldsVisible(false);
-        const durationHeight = modeSection.offsetHeight;
-
-        const useInterval = intervalHeight >= durationHeight;
-        const modeHeight = Math.max(intervalHeight, durationHeight);
-        setFieldsVisible(useInterval);
-
-        const isVisible = (el) => !el.classList.contains('hidden') && getComputedStyle(el).display !== 'none';
-        const countGaps = (container) => {
-            const visibleChildren = Array.from(container.children).filter(isVisible);
-            return Math.max(0, visibleChildren.length - 1);
-        };
-
-        const gapCount = countGaps(card)
-            + countGaps(content)
-            + Array.from(content.children).filter(isVisible).reduce((sum, section) => sum + countGaps(section), 0)
-            + countGaps(modeSection);
-
-        const cardStyles = getComputedStyle(card);
-        const paddingTop = parseFloat(cardStyles.paddingTop) || 0;
-        const paddingBottom = parseFloat(cardStyles.paddingBottom) || 0;
-        const availableHeight = card.clientHeight - paddingTop - paddingBottom;
-
-        const totalBaseHeight = content.offsetHeight + modeHeight + actions.offsetHeight;
-        let scheduleGap = gapCount > 0 ? (availableHeight - totalBaseHeight) / gapCount : 0;
-        if (!Number.isFinite(scheduleGap) || scheduleGap < 0) scheduleGap = 0;
-
-        card.style.setProperty('--schedule-gap', `${scheduleGap}px`);
-
-        const modeGapCount = countGaps(modeSection);
-        if (modeHeight) {
-            modeSection.style.minHeight = `${modeHeight + scheduleGap * modeGapCount}px`;
-        }
-
-        if (intervalHidden) {
-            intervalFields.classList.add('hidden');
-        } else {
-            intervalFields.classList.remove('hidden');
-        }
-        if (durationHidden) {
-            durationFields.classList.add('hidden');
-        } else {
-            durationFields.classList.remove('hidden');
-        }
-
-        card.style.visibility = previousVisibility;
     };
 
     renderInlineCalendar();
@@ -784,6 +721,47 @@ function setupInlineSchedule() {
 
     // Send Mode Tiles
     const tiles = document.querySelectorAll('.schedule-mode-tile');
+    const scrollModeFieldsIntoView = (mode) => {
+        if (mode !== 'interval' && mode !== 'duration') return;
+
+        const container = document.querySelector('#view-new-campaign .schedule-panel-content');
+        const target = document.getElementById(mode === 'interval' ? 'interval-fields' : 'duration-fields');
+        if (!container || !target || target.classList.contains('hidden')) return;
+
+        const reveal = () => {
+            const scrollable = getComputedStyle(container).overflowY !== 'visible'
+                && container.scrollHeight > container.clientHeight + 2;
+
+            if (!scrollable) {
+                target.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+                return;
+            }
+
+            const containerRect = container.getBoundingClientRect();
+            const targetRect = target.getBoundingClientRect();
+            const padding = 12;
+
+            const targetTop = targetRect.top - containerRect.top + container.scrollTop;
+            const targetBottom = targetRect.bottom - containerRect.top + container.scrollTop;
+            const viewTop = container.scrollTop + padding;
+            const viewBottom = container.scrollTop + container.clientHeight - padding;
+
+            if (targetBottom > viewBottom) {
+                container.scrollTo({
+                    top: targetBottom - container.clientHeight + padding,
+                    behavior: 'smooth'
+                });
+            } else if (targetTop < viewTop) {
+                container.scrollTo({
+                    top: Math.max(0, targetTop - padding),
+                    behavior: 'smooth'
+                });
+            }
+        };
+
+        requestAnimationFrame(() => requestAnimationFrame(reveal));
+    };
+
     tiles.forEach(t => {
         t.addEventListener('click', () => {
             tiles.forEach(x => x.classList.remove('active'));
@@ -792,6 +770,7 @@ function setupInlineSchedule() {
             document.getElementById('interval-fields').classList.toggle('hidden', mode !== 'interval');
             document.getElementById('duration-fields').classList.toggle('hidden', mode !== 'duration');
             renderFileList(); // Update delays
+            scrollModeFieldsIntoView(mode);
         });
     });
 

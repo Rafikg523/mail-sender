@@ -24,6 +24,7 @@
     --shadow: 0 6px 12px -2px rgb(0 19 59 / 0.12);
 
     --radius: 0.5rem;
+    --campaign-panel-width: clamp(260px, 26vw, 340px);
 }
 
 
@@ -1208,15 +1209,16 @@ input.timepicker-value:focus {
 }
 
 .campaign-schedule-panel {
-    flex: 0 0 340px;
+    flex: 0 0 var(--campaign-panel-width);
     position: fixed;
     top: 0;
     right: 2rem;
     height: 100vh;
-    width: 340px;
+    width: min(100%, var(--campaign-panel-width));
     padding: 1.5rem 0;
     display: flex;
     flex-direction: column;
+    overflow: hidden;
     z-index: 100;
 }
 
@@ -1225,6 +1227,10 @@ input.timepicker-value:focus {
     display: flex;
     flex-direction: column;
     flex: 1;
+    min-height: 0;
+    min-width: 0;
+    width: 100%;
+    max-width: 100%;
     background: var(--surface);
     border-radius: var(--radius);
     box-shadow: var(--shadow);
@@ -1249,7 +1255,7 @@ input.timepicker-value:focus {
 
 /* Adjust main content to account for fixed panel */
 .campaign-layout {
-    padding-right: 375px;
+    padding-right: calc(var(--campaign-panel-width) + 2.25rem);
 }
 
 .schedule-panel-section {
@@ -1555,24 +1561,81 @@ input.timepicker-value.compact {
 /* Responsive */
 @media (max-width: 1100px) {
     .campaign-layout {
+        padding-right: calc(var(--campaign-panel-width) + 2.25rem);
+    }
+
+    .campaign-schedule-panel {
+        flex: 0 0 var(--campaign-panel-width);
+        width: min(100%, var(--campaign-panel-width));
+        position: fixed;
+        top: 0;
+        right: 2rem;
+        height: 100vh;
+        overflow: hidden;
+    }
+
+    .schedule-panel-card {
         flex-direction: column;
+        flex-wrap: nowrap;
+        gap: 1rem;
+    }
+
+    .schedule-panel-section {
+        flex: 0 0 auto;
+        min-width: 0;
+        width: 100%;
+    }
+
+    #view-scheduled-details .schedule-panel-card,
+    #view-new-campaign .schedule-panel-card {
+        flex-direction: column;
+        flex-wrap: nowrap;
+        gap: 1rem;
+    }
+
+    #view-scheduled-details .schedule-panel-content,
+    #view-new-campaign .schedule-panel-content {
+        width: 100%;
+        padding-right: 0;
+        overflow-y: auto;
+        overflow-x: hidden;
+    }
+
+    #view-scheduled-details .schedule-panel-section,
+    #view-new-campaign .schedule-panel-section {
+        min-width: 0;
+        width: 100%;
+    }
+
+    #view-scheduled-details .scheduled-details-actions,
+    #view-new-campaign .schedule-panel-actions {
+        width: 100%;
+    }
+}
+
+@media (max-width: 900px) {
+    .campaign-layout {
+        flex-direction: column;
+        padding-right: 0;
     }
 
     .campaign-schedule-panel {
         flex: 1;
         width: 100%;
         position: static;
+        top: auto;
+        right: auto;
+        height: auto;
+        overflow: visible;
     }
 
     .schedule-panel-card {
-        flex-direction: row;
-        flex-wrap: wrap;
-        gap: 1.5rem;
+        min-height: 0;
     }
 
-    .schedule-panel-section {
-        flex: 1;
-        min-width: 250px;
+    #view-scheduled-details .schedule-panel-content,
+    #view-new-campaign .schedule-panel-content {
+        overflow: visible;
     }
 }
 
@@ -1669,6 +1732,10 @@ input.timepicker-value.compact {
     display: flex;
     flex-direction: column;
     gap: 0.75rem;
+}
+
+#view-scheduled-details .scheduled-details-actions {
+    margin-top: 0.75rem;
 }
 
 .btn-edit {
@@ -1824,15 +1891,18 @@ input[type="number"][readonly] {
     min-height: 0;
     justify-content: flex-start;
     gap: var(--schedule-gap);
+    overflow: hidden;
 }
 
 #view-new-campaign .schedule-panel-content {
     display: flex;
     flex-direction: column;
-    flex: 0 0 auto;
+    flex: 1 1 auto;
+    min-height: 0;
     gap: var(--schedule-gap);
-    overflow: visible;
-    padding-right: 0;
+    overflow-y: auto;
+    overflow-x: hidden;
+    padding-right: 0.25rem;
 }
 
 #view-new-campaign .schedule-panel-section {
@@ -1846,6 +1916,11 @@ input[type="number"][readonly] {
 #view-new-campaign .schedule-panel-actions {
     margin-top: 0;
     width: 100%;
+    position: sticky;
+    bottom: 0;
+    z-index: 3;
+    padding-top: 0.5rem;
+    background: linear-gradient(to bottom, rgba(255, 255, 255, 0), var(--surface) 35%);
 }
 
 #view-scheduled-details .inline-datepicker,
@@ -1925,6 +2000,67 @@ input[type="number"][readonly] {
     border-color: var(--border);
     color: var(--text-muted);
     background: var(--bg);
+}
+
+@media (max-width: 700px) {
+    #view-scheduled-details .schedule-panel-card,
+    #view-new-campaign .schedule-panel-card {
+        padding: 0.875rem;
+    }
+
+    #view-scheduled-details .time-picker-row,
+    #view-new-campaign .time-picker-row {
+        flex-direction: column;
+        gap: 0.75rem;
+    }
+
+    #view-scheduled-details .time-presets,
+    #view-new-campaign .time-presets {
+        width: 100%;
+        flex-direction: row;
+        flex-wrap: wrap;
+        gap: 0.5rem;
+    }
+
+    #view-scheduled-details .time-preset-btn,
+    #view-new-campaign .time-preset-btn {
+        flex: 1 1 calc(50% - 0.25rem);
+        min-height: 36px;
+    }
+
+    #view-scheduled-details .schedule-mode-tiles,
+    #view-new-campaign .schedule-mode-tiles {
+        flex-wrap: wrap;
+    }
+
+    #view-scheduled-details .schedule-mode-tile,
+    #view-new-campaign .schedule-mode-tile {
+        flex: 1 1 calc(50% - 0.25rem);
+    }
+
+    #view-scheduled-details .interval-row,
+    #view-new-campaign .interval-row {
+        flex-wrap: wrap;
+        justify-content: flex-start;
+    }
+
+    #view-scheduled-details .interval-row label,
+    #view-new-campaign .interval-row label {
+        min-width: 32px;
+    }
+}
+
+@media (max-width: 420px) {
+
+    #view-scheduled-details .timepicker-value.compact,
+    #view-new-campaign .timepicker-value.compact,
+    #view-scheduled-details input.timepicker-value.compact,
+    #view-new-campaign input.timepicker-value.compact {
+        width: 52px;
+        min-width: 52px;
+        max-width: 52px;
+        font-size: 1.25rem;
+    }
 }
 
 /* Highlight Active Job Row */
