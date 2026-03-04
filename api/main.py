@@ -7,12 +7,14 @@ import time
 import logging
 import shutil
 import bleach
+from bleach.css_sanitizer import CSSSanitizer
 from datetime import datetime, timedelta, timezone
 from typing import Optional, List, Dict, Any
 
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, FileResponse, StreamingResponse
+from pydantic import BaseModel
 from sqlalchemy import create_engine, text
 from sqlalchemy.exc import IntegrityError
 from redis import Redis
@@ -175,25 +177,59 @@ ALLOWED_HTML_TAGS = [
     "p", "br", "strong", "em", "u", "s", "a",
     "ol", "ul", "li", "h1", "h2", "h3",
     "blockquote", "pre", "code", "span", "div",
+    "img", "hr", "table", "thead", "tbody", "tfoot", "tr", "td", "th",
 ]
 ALLOWED_HTML_ATTRS = {
-    "a": ["href", "title", "target", "rel"],
-    "span": ["class"],
-    "div": ["class"],
-    "p": ["class"],
-    "ol": ["class"],
-    "ul": ["class"],
-    "li": ["class"],
-    "h1": ["class"],
-    "h2": ["class"],
-    "h3": ["class"],
-    "code": ["class"],
-    "pre": ["class"],
+    "*": ["class", "style"],
+    "a": ["href", "title", "target", "rel", "class", "style"],
+    "img": ["src", "alt", "title", "width", "height", "class", "style"],
+    "table": ["width", "border", "cellpadding", "cellspacing", "class", "style"],
+    "td": ["colspan", "rowspan", "width", "height", "class", "style"],
+    "th": ["colspan", "rowspan", "width", "height", "class", "style"],
 }
-ALLOWED_HTML_PROTOCOLS = ["http", "https", "mailto"]
+ALLOWED_HTML_PROTOCOLS = ["http", "https", "mailto", "tel"]
+ALLOWED_CSS_PROPERTIES = [
+    "background",
+    "background-color",
+    "border",
+    "border-bottom",
+    "border-collapse",
+    "border-left",
+    "border-right",
+    "border-top",
+    "clear",
+    "color",
+    "display",
+    "float",
+    "font-family",
+    "font-size",
+    "font-style",
+    "font-weight",
+    "height",
+    "line-height",
+    "margin",
+    "margin-bottom",
+    "margin-left",
+    "margin-right",
+    "margin-top",
+    "max-width",
+    "min-width",
+    "padding",
+    "padding-bottom",
+    "padding-left",
+    "padding-right",
+    "padding-top",
+    "text-align",
+    "text-decoration",
+    "vertical-align",
+    "white-space",
+    "width",
+]
+CSS_SANITIZER = CSSSanitizer(allowed_css_properties=ALLOWED_CSS_PROPERTIES)
 
 FILENAME_SAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
 UPLOAD_ID_RE = re.compile(r"^[A-Za-z0-9._-]{8,200}$")
+EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
 
 
 def sanitize_html(value: str) -> str:
@@ -202,6 +238,7 @@ def sanitize_html(value: str) -> str:
         tags=ALLOWED_HTML_TAGS,
         attributes=ALLOWED_HTML_ATTRS,
         protocols=ALLOWED_HTML_PROTOCOLS,
+        css_sanitizer=CSS_SANITIZER,
         strip=True,
     )
 
@@ -238,6 +275,40 @@ def sanitize_upload_id(upload_id: str) -> str:
     if not UPLOAD_ID_RE.fullmatch(upload_id):
         raise HTTPException(400, "Nieprawidłowy upload_id")
     return upload_id
+
+
+def normalize_email_address(value: str) -> str:
+    return (value or "").strip().lower()
+
+
+def is_valid_email_address(value: str) -> bool:
+    return bool(EMAIL_RE.fullmatch(normalize_email_address(value)))
+
+
+def list_unverified_emails(emails: List[str]) -> List[str]:
+    normalized: List[str] = []
+    seen = set()
+
+    for raw_email in emails:
+        email = normalize_email_address(raw_email)
+        if not email or not is_valid_email_address(email):
+            continue
+        if email in seen:
+            continue
+        seen.add(email)
+        normalized.append(email)
+
+    if not normalized:
+        return []
+
+    with engine.begin() as conn:
+        verified = conn.execute(
+            text("SELECT email FROM verified_email WHERE email = ANY(:emails)"),
+            {"emails": normalized}
+        ).scalars().all()
+
+    verified_set = set(verified)
+    return [email for email in normalized if email not in verified_set]
 
 
 def cleanup_temp_uploads() -> None:
@@ -332,6 +403,7 @@ def init_db():
           id SERIAL PRIMARY KEY,
           campaign_id INT NOT NULL REFERENCES campaign(id) ON DELETE CASCADE,
           to_email TEXT NOT NULL,
+          subject TEXT,
           file_path TEXT NOT NULL,
           file_sha256 TEXT NOT NULL,
           fingerprint TEXT NOT NULL UNIQUE,
@@ -350,6 +422,13 @@ def init_db():
           name TEXT NOT NULL,
           subject TEXT NOT NULL,
           body TEXT NOT NULL,
+          created_at TIMESTAMP NOT NULL DEFAULT NOW()
+        );
+        """))
+        conn.execute(text("""
+        CREATE TABLE IF NOT EXISTS verified_email (
+          id SERIAL PRIMARY KEY,
+          email TEXT NOT NULL UNIQUE,
           created_at TIMESTAMP NOT NULL DEFAULT NOW()
         );
         """))
@@ -402,6 +481,7 @@ def check_schema():
             conn.execute(text("ALTER TABLE email_job ADD COLUMN IF NOT EXISTS scheduled_send_at TIMESTAMP"))
             # Column for initial calculated delay (WYSIWYG scheduling)
             conn.execute(text("ALTER TABLE email_job ADD COLUMN IF NOT EXISTS initial_delay_seconds INT"))
+            conn.execute(text("ALTER TABLE email_job ADD COLUMN IF NOT EXISTS subject TEXT"))
             conn.execute(text("ALTER TABLE email_job ADD COLUMN IF NOT EXISTS last_attempt_at TIMESTAMP"))
             conn.execute(text("ALTER TABLE email_job ALTER COLUMN status SET DEFAULT 'queued'"))
             conn.execute(text("UPDATE email_job SET status='queued' WHERE status='pending'"))
@@ -497,7 +577,7 @@ def get_campaign(campaign_id: int):
         if not c:
             raise HTTPException(404, "Nie znaleziono kampanii")
         jobs = conn.execute(text("""
-          SELECT id, to_email, file_path, status, attempts, last_error, sent_at, scheduled_send_at, initial_delay_seconds
+          SELECT id, to_email, subject, file_path, status, attempts, last_error, sent_at, scheduled_send_at, initial_delay_seconds
           FROM email_job WHERE campaign_id=:id ORDER BY id
         """), {"id": campaign_id}).mappings().all()
         
@@ -642,10 +722,21 @@ def scheduler_jobs():
     return list_scheduled()
 
 @app.put("/api/jobs/{id}")
-def update_email_job(id: int, to_email: str = Form(None)):
+def update_email_job(
+    id: int,
+    to_email: str = Form(None),
+    subject: str = Form(None),
+):
     with engine.begin() as conn:
         job = conn.execute(text("""
-            SELECT j.id, c.status
+            SELECT
+                j.id,
+                j.to_email,
+                j.subject,
+                j.file_sha256,
+                c.status,
+                c.subject AS campaign_subject,
+                c.body AS campaign_body
             FROM email_job j
             JOIN campaign c ON c.id = j.campaign_id
             WHERE j.id=:id
@@ -654,13 +745,48 @@ def update_email_job(id: int, to_email: str = Form(None)):
             raise HTTPException(404, "Job not found")
         if job["status"] != "scheduled":
             raise HTTPException(409, "Edycja adresatów możliwa tylko przed startem kampanii")
-            
-        if to_email:
-             # Update fingerprint too? Technically yes, but maybe overkill for now.
-             # Ideally fingerprint should be unique. If we change email, we might collide?
-             # Let's just update email for now.
-             conn.execute(text("UPDATE email_job SET to_email=:email WHERE id=:id"), {"email": to_email, "id": id})
-             
+
+        if to_email is None and subject is None:
+            return {"ok": True}
+
+        normalized_to_email = job["to_email"]
+        if to_email is not None:
+            normalized_to_email = normalize_email_address(to_email)
+            if not is_valid_email_address(normalized_to_email):
+                raise HTTPException(400, "Nieprawidłowy email")
+            if list_unverified_emails([normalized_to_email]):
+                raise HTTPException(400, f"Email nie jest zweryfikowany: {normalized_to_email}")
+
+        normalized_subject = job["subject"]
+        if subject is not None:
+            stripped_subject = subject.strip()
+            normalized_subject = stripped_subject or None
+
+        effective_subject_for_fingerprint = normalized_subject or job["campaign_subject"]
+        new_fingerprint = fingerprint(
+            normalized_to_email,
+            effective_subject_for_fingerprint,
+            job["campaign_body"],
+            job["file_sha256"],
+        )
+
+        try:
+            conn.execute(
+                text("""
+                    UPDATE email_job
+                    SET to_email=:email, subject=:subject, fingerprint=:fp
+                    WHERE id=:id
+                """),
+                {
+                    "email": normalized_to_email,
+                    "subject": normalized_subject,
+                    "fp": new_fingerprint,
+                    "id": id,
+                },
+            )
+        except IntegrityError:
+            raise HTTPException(409, "Istnieje już identyczny adresat dla tego pliku i tematu")
+
     return {"ok": True}
 
 
@@ -810,6 +936,107 @@ def parse_emails(filenames: List[str]):
             result[name] = ""
     return result
 
+
+class VerifiedEmailsCheckRequest(BaseModel):
+    emails: List[str] = []
+
+
+class VerifiedEmailCreateRequest(BaseModel):
+    email: str
+
+
+@app.post("/api/verified-emails/check")
+def check_verified_emails(payload: VerifiedEmailsCheckRequest):
+    requested_emails: List[str] = []
+    seen = set()
+
+    for raw_email in payload.emails or []:
+        email = normalize_email_address(raw_email)
+        if not email or not is_valid_email_address(email):
+            continue
+        if email in seen:
+            continue
+        seen.add(email)
+        requested_emails.append(email)
+
+    if not requested_emails:
+        return {"statuses": {}, "verified_emails": []}
+
+    with engine.begin() as conn:
+        verified_rows = conn.execute(
+            text("SELECT email FROM verified_email WHERE email = ANY(:emails)"),
+            {"emails": requested_emails}
+        ).scalars().all()
+
+    verified_set = set(verified_rows)
+    statuses = {email: email in verified_set for email in requested_emails}
+
+    return {
+        "statuses": statuses,
+        "verified_emails": [email for email in requested_emails if email in verified_set]
+    }
+
+
+@app.post("/api/verified-emails")
+def add_verified_email(payload: VerifiedEmailCreateRequest):
+    email = normalize_email_address(payload.email)
+    if not is_valid_email_address(email):
+        raise HTTPException(400, "Nieprawidłowy email")
+
+    with engine.begin() as conn:
+        result = conn.execute(
+            text("""
+                INSERT INTO verified_email(email)
+                VALUES(:email)
+                ON CONFLICT (email) DO NOTHING
+            """),
+            {"email": email}
+        )
+
+    return {
+        "ok": True,
+        "email": email,
+        "added": (result.rowcount or 0) > 0,
+    }
+
+
+@app.get("/api/verified-emails")
+def list_verified_emails():
+    with engine.begin() as conn:
+        rows = conn.execute(text("""
+            SELECT email, created_at
+            FROM verified_email
+            ORDER BY created_at DESC, email ASC
+            LIMIT 1000
+        """)).mappings().all()
+
+    return [
+        {
+            "email": row["email"],
+            "created_at": ensure_utc(row["created_at"]),
+        }
+        for row in rows
+    ]
+
+
+@app.delete("/api/verified-emails")
+def delete_verified_email(email: str):
+    normalized_email = normalize_email_address(email)
+    if not is_valid_email_address(normalized_email):
+        raise HTTPException(400, "Nieprawidłowy email")
+
+    with engine.begin() as conn:
+        result = conn.execute(
+            text("DELETE FROM verified_email WHERE email = :email"),
+            {"email": normalized_email}
+        )
+
+    return {
+        "ok": True,
+        "email": normalized_email,
+        "deleted": (result.rowcount or 0) > 0,
+    }
+
 # Pre-upload files endpoint - uploads before campaign creation
 @app.post("/api/pre-upload")
 async def pre_upload_file(
@@ -939,8 +1166,6 @@ def health():
 # UWAGA: Zduplikowany endpoint /api/history został usunięty
 # Poprawna wersja z ensure_utc() znajduje się powyżej (linia ~188)
 
-from pydantic import BaseModel
-
 class PresetCreate(BaseModel):
     name: str
     subject: str
@@ -1037,7 +1262,7 @@ def update_campaign(
 ):
     with engine.begin() as conn:
         c = conn.execute(text("""
-            SELECT status, send_mode, interval_minutes, interval_variance_seconds,
+            SELECT status, subject, send_mode, interval_minutes, interval_variance_seconds,
                    duration_minutes, duration_variance_minutes,
                    delay_seconds, delay_variance_seconds
             FROM campaign WHERE id=:id
@@ -1102,6 +1327,18 @@ def update_campaign(
         if updates:
             sql = f"UPDATE campaign SET {', '.join(updates)} WHERE id=:id"
             conn.execute(text(sql), params)
+
+        if subject is not None:
+            conn.execute(text("""
+                UPDATE email_job
+                SET subject=:new_subject
+                WHERE campaign_id=:id
+                  AND (subject IS NULL OR subject=:old_subject)
+            """), {
+                "id": id,
+                "new_subject": subject,
+                "old_subject": c["subject"],
+            })
 
         # Recalculate delay config if delay_seconds not explicitly provided
         if c["status"] == "scheduled":
@@ -1290,7 +1527,8 @@ def delete_job(id: int):
 async def add_files_to_campaign(
     id: int, 
     files: List[UploadFile] = File(...),
-    file_emails: Optional[str] = Form(None)
+    file_emails: Optional[str] = Form(None),
+    file_subjects: Optional[str] = Form(None)
 ):
     import json
     
@@ -1300,6 +1538,36 @@ async def add_files_to_campaign(
             custom_emails = json.loads(file_emails)
         except json.JSONDecodeError:
             pass
+
+    custom_subjects = {}
+    if file_subjects:
+        try:
+            custom_subjects = json.loads(file_subjects)
+            if not isinstance(custom_subjects, dict):
+                custom_subjects = {}
+        except json.JSONDecodeError:
+            pass
+
+    candidate_recipients: List[str] = []
+    for f in files:
+        custom_email = custom_emails.get(f.filename)
+        if custom_email:
+            normalized_custom_email = normalize_email_address(custom_email)
+            if not is_valid_email_address(normalized_custom_email):
+                raise HTTPException(400, f"Nieprawidłowy email: {custom_email}")
+            custom_emails[f.filename] = normalized_custom_email
+            candidate_recipients.append(normalized_custom_email)
+            continue
+        try:
+            local_part = parse_filename_to_email_local_part(f.filename)
+            candidate_recipients.append(f"{local_part}@{DOMAIN}")
+        except ValueError:
+            # Invalid filename-based email will still be handled in processing loop.
+            continue
+
+    unverified = list_unverified_emails(candidate_recipients)
+    if unverified:
+        raise HTTPException(400, f"Niezweryfikowane maile: {', '.join(unverified)}")
 
     # Verify campaign exists
     with engine.begin() as conn:
@@ -1320,6 +1588,8 @@ async def add_files_to_campaign(
          try:
             # Check if we have a custom email for this file
             custom_email = custom_emails.get(f.filename)
+            custom_subject = custom_subjects.get(f.filename)
+            job_subject = custom_subject.strip() if isinstance(custom_subject, str) and custom_subject.strip() else None
 
             if custom_email:
                 to_email = custom_email
@@ -1333,16 +1603,17 @@ async def add_files_to_campaign(
                 logging.error(f"Invalid filename {f.filename}: {e.detail}")
                 continue
             _, file_sha = await save_upload_file_limited(f, save_path, MAX_FILE_SIZE_BYTES)
-            fp = fingerprint(to_email, campaign.subject, campaign.body, file_sha)
+            fp = fingerprint(to_email, job_subject or campaign.subject, campaign.body, file_sha)
             
             with engine.begin() as conn:
                 job_id = conn.execute(text("""
-                  INSERT INTO email_job(campaign_id, to_email, file_path, file_sha256, fingerprint)
-                  VALUES(:cid, :to, :path, :sha, :fp)
+                  INSERT INTO email_job(campaign_id, to_email, subject, file_path, file_sha256, fingerprint)
+                  VALUES(:cid, :to, :subject, :path, :sha, :fp)
                   RETURNING id
                 """), {
                     "cid": id,
                     "to": to_email,
+                    "subject": job_subject,
                     "path": save_path,
                     "sha": file_sha,
                     "fp": fp
@@ -1396,6 +1667,7 @@ async def create_campaign(
     delay_variance_seconds: Optional[int] = Form(None),
     files: Optional[List[UploadFile]] = File(None),
     file_emails: Optional[str] = Form(None),  # JSON string: {"filename": "email"}
+    file_subjects: Optional[str] = Form(None),  # JSON string: {"filename": "subject"}
     file_delays: Optional[str] = Form(None),  # JSON string: {"filename": delay_seconds}
     preuploaded_files: Optional[str] = Form(None)  # JSON list of {upload_id, filename, email?, delay_seconds?}
 ):
@@ -1413,6 +1685,15 @@ async def create_campaign(
         except json.JSONDecodeError:
             pass
 
+    custom_subjects = {}
+    if file_subjects:
+        try:
+            custom_subjects = json.loads(file_subjects)
+            if not isinstance(custom_subjects, dict):
+                custom_subjects = {}
+        except json.JSONDecodeError:
+            pass
+
     preuploads = []
     if preuploaded_files:
         try:
@@ -1425,6 +1706,46 @@ async def create_campaign(
     files = files or []
     if not files and not preuploads:
         raise HTTPException(400, "Brak plików")
+
+    candidate_recipients: List[str] = []
+
+    for f in files:
+        custom_email = custom_emails.get(f.filename)
+        if custom_email:
+            normalized_custom_email = normalize_email_address(custom_email)
+            if not is_valid_email_address(normalized_custom_email):
+                raise HTTPException(400, f"Nieprawidłowy email: {custom_email}")
+            custom_emails[f.filename] = normalized_custom_email
+            candidate_recipients.append(normalized_custom_email)
+            continue
+        try:
+            local_part = parse_filename_to_email_local_part(f.filename)
+            candidate_recipients.append(f"{local_part}@{DOMAIN}")
+        except ValueError:
+            # Invalid filename-based email will still be handled in processing loop.
+            continue
+
+    for item in preuploads:
+        if not isinstance(item, dict):
+            raise HTTPException(400, "Invalid preuploaded_files")
+        original_name = item.get("filename") or item.get("original_name") or ""
+        custom_email = item.get("email") or custom_emails.get(original_name)
+        if custom_email:
+            normalized_custom_email = normalize_email_address(custom_email)
+            if not is_valid_email_address(normalized_custom_email):
+                raise HTTPException(400, f"Nieprawidłowy email: {custom_email}")
+            item["email"] = normalized_custom_email
+            candidate_recipients.append(normalized_custom_email)
+            continue
+        try:
+            local_part = parse_filename_to_email_local_part(original_name)
+            candidate_recipients.append(f"{local_part}@{DOMAIN}")
+        except ValueError:
+            continue
+
+    unverified = list_unverified_emails(candidate_recipients)
+    if unverified:
+        raise HTTPException(400, f"Niezweryfikowane maile: {', '.join(unverified)}")
 
     scheduled_dt = None
     status = "running"
@@ -1482,6 +1803,8 @@ async def create_campaign(
 
     for f in files:
         custom_email = custom_emails.get(f.filename)
+        custom_subject = custom_subjects.get(f.filename)
+        job_subject = custom_subject.strip() if isinstance(custom_subject, str) and custom_subject.strip() else None
 
         if custom_email:
             to_email = custom_email
@@ -1524,17 +1847,18 @@ async def create_campaign(
             continue
 
         _, file_sha = await save_upload_file_limited(f, save_path, MAX_FILE_SIZE_BYTES)
-        fp = fingerprint(to_email, subject, body, file_sha)
+        fp = fingerprint(to_email, job_subject or subject, body, file_sha)
 
         try:
             with engine.begin() as conn:
                 job_id = conn.execute(text("""
-                  INSERT INTO email_job(campaign_id, to_email, file_path, file_sha256, fingerprint, status)
-                  VALUES(:cid, :to, :path, :sha, :fp, 'queued')
+                  INSERT INTO email_job(campaign_id, to_email, subject, file_path, file_sha256, fingerprint, status)
+                  VALUES(:cid, :to, :subject, :path, :sha, :fp, 'queued')
                   RETURNING id
                 """), {
                     "cid": campaign_id,
                     "to": to_email,
+                    "subject": job_subject,
                     "path": save_path,
                     "sha": file_sha,
                     "fp": fp
@@ -1562,6 +1886,9 @@ async def create_campaign(
             upload_id = sanitize_upload_id(str(item.get("upload_id") or ""))
             original_name = item.get("filename") or item.get("original_name") or upload_id
             custom_email = item.get("email") or custom_emails.get(original_name)
+            item_subject = item.get("subject") if isinstance(item, dict) else None
+            custom_subject = item_subject if isinstance(item_subject, str) else custom_subjects.get(original_name)
+            job_subject = custom_subject.strip() if isinstance(custom_subject, str) and custom_subject.strip() else None
 
             if custom_email:
                 to_email = custom_email
@@ -1600,17 +1927,18 @@ async def create_campaign(
             try:
                 dest_path, _safe_name = dedupe_path(campaign_dir, original_name)
                 file_sha = sha256_file(temp_path)
-                fp = fingerprint(to_email, subject, body, file_sha)
+                fp = fingerprint(to_email, job_subject or subject, body, file_sha)
                 shutil.move(temp_path, dest_path)
 
                 with engine.begin() as conn:
                     job_id = conn.execute(text("""
-                      INSERT INTO email_job(campaign_id, to_email, file_path, file_sha256, fingerprint, status)
-                      VALUES(:cid, :to, :path, :sha, :fp, 'queued')
+                      INSERT INTO email_job(campaign_id, to_email, subject, file_path, file_sha256, fingerprint, status)
+                      VALUES(:cid, :to, :subject, :path, :sha, :fp, 'queued')
                       RETURNING id
                     """), {
                         "cid": campaign_id,
                         "to": to_email,
+                        "subject": job_subject,
                         "path": dest_path,
                         "sha": file_sha,
                         "fp": fp

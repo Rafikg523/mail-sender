@@ -37,6 +37,9 @@ export class AppSidebar extends HTMLElement {
                     <a href="index.html" data-nav="dashboard" class="nav-item ${activePage === 'dashboard' ? 'active' : ''}">
                         Centrum wiadomości
                     </a>
+                    <a href="verified_emails.html" data-nav="verifiedEmails" class="nav-item ${activePage === 'verifiedEmails' ? 'active' : ''}">
+                        Maile zweryfikowane
+                    </a>
                 </nav>
 
                 <div class="sidebar-section">
@@ -133,8 +136,8 @@ export class AppSidebar extends HTMLElement {
         }
 
         this.refreshInFlight = true;
-        this.refreshNotifications()
-            .catch((err) => console.error("Failed to refresh notifications", err))
+        this.refreshSidebarData()
+            .catch((err) => console.error("Failed to refresh sidebar data", err))
             .finally(() => {
                 this.refreshInFlight = false;
                 if (this.refreshQueued) {
@@ -142,6 +145,10 @@ export class AppSidebar extends HTMLElement {
                     this.queueNotificationsRefresh();
                 }
             });
+    }
+
+    async refreshSidebarData() {
+        await this.refreshNotifications();
     }
 
     async refreshNotifications() {

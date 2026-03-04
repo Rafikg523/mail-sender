@@ -17,6 +17,14 @@ let sdOriginalJobs = [];
 let sdOriginalScheduledDate = null;
 
 let delayFetchTimeout = null;
+const PERSONALIZATION_FIELDS = Object.freeze({
+    surname: { token: '[nazwisko]' },
+    first_name: { token: '[imie]' }
+});
+const PERSONALIZATION_TOKENS = Object.values(PERSONALIZATION_FIELDS).map(field => field.token);
+let emailVerificationStatuses = new Map();
+let emailVerificationFetchTimeout = null;
+let emailVerificationRequestSeq = 0;
 
 function addCleanup(task) {
     cleanupTasks.push(task);
@@ -79,6 +87,415 @@ function updateSdFileListLabel() {
     if (!label) return;
     const count = Array.isArray(currentJobs) ? currentJobs.length : 0;
     label.textContent = `Lista Odbiorców (${count} ${getFileCountLabel(count)})`;
+}
+
+function normalizeSpaces(value) {
+    return String(value || '').replace(/\s+/g, ' ').trim();
+}
+
+function getSdSubjectInput() {
+    return document.getElementById("sd-subject");
+}
+
+function ensureSdPersonalizationControls() {
+    const subjectInput = getSdSubjectInput();
+    if (!subjectInput) return [];
+
+    const formGroup = subjectInput.closest('.form-group');
+    if (!formGroup) return [];
+
+    let row = formGroup.querySelector('.subject-label-row');
+    if (!row) {
+        row = document.createElement('div');
+        row.className = 'subject-label-row';
+
+        const existingLabel = formGroup.querySelector('label[for="sd-subject"], label');
+        if (existingLabel) {
+            existingLabel.setAttribute('for', 'sd-subject');
+            row.appendChild(existingLabel);
+        } else {
+            const label = document.createElement('label');
+            label.setAttribute('for', 'sd-subject');
+            label.textContent = 'Tytuł Wiadomości';
+            row.appendChild(label);
+        }
+        formGroup.insertBefore(row, subjectInput);
+    }
+
+    let toggle = row.querySelector('#sd-subject-token-buttons');
+    if (!toggle) {
+        toggle = document.createElement('div');
+        toggle.className = 'subject-personalization-toggle';
+        toggle.id = 'sd-subject-token-buttons';
+        toggle.innerHTML = `
+            <button type="button" class="subject-token-btn" data-token="[imie]" disabled>Imię</button>
+            <button type="button" class="subject-token-btn" data-token="[nazwisko]" disabled>Nazwisko</button>
+        `;
+        row.appendChild(toggle);
+    }
+
+    return Array.from(toggle.querySelectorAll('.subject-token-btn'));
+}
+
+function getSdPersonalizationTokenButtons() {
+    return ensureSdPersonalizationControls();
+}
+
+function dispatchSubjectInputEvent(input) {
+    if (!input) return;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
+function findPersonalizationToken(subject) {
+    const value = String(subject || '');
+    let matchedToken = null;
+    let matchedIndex = Infinity;
+    PERSONALIZATION_TOKENS.forEach(token => {
+        const idx = value.indexOf(token);
+        if (idx !== -1 && idx < matchedIndex) {
+            matchedToken = token;
+            matchedIndex = idx;
+        }
+    });
+    return matchedToken;
+}
+
+function hasPersonalizationToken(subject) {
+    return Boolean(findPersonalizationToken(subject));
+}
+
+function findPersonalizationTokenRanges(value) {
+    const ranges = [];
+    PERSONALIZATION_TOKENS.forEach(token => {
+        let index = value.indexOf(token);
+        while (index !== -1) {
+            ranges.push({ token, start: index, end: index + token.length });
+            index = value.indexOf(token, index + token.length);
+        }
+    });
+    ranges.sort((a, b) => a.start - b.start);
+    return ranges;
+}
+
+function removeTokenRangesFromInput(input, ranges, cursorStart) {
+    if (!input || !ranges.length) return false;
+
+    let nextValue = input.value;
+    let nextCursor = cursorStart;
+    ranges
+        .slice()
+        .sort((a, b) => b.start - a.start)
+        .forEach(range => {
+            nextValue = `${nextValue.slice(0, range.start)}${nextValue.slice(range.end)}`;
+            if (nextCursor > range.start) {
+                nextCursor = Math.max(range.start, nextCursor - (range.end - range.start));
+            }
+        });
+
+    input.value = nextValue;
+    input.setSelectionRange(nextCursor, nextCursor);
+    dispatchSubjectInputEvent(input);
+    return true;
+}
+
+function handleSdSubjectTokenDeletion(event) {
+    if (event.key !== 'Backspace' && event.key !== 'Delete') return;
+
+    const input = event.target;
+    if (!(input instanceof HTMLInputElement)) return;
+
+    const value = input.value || '';
+    const ranges = findPersonalizationTokenRanges(value);
+    if (!ranges.length) return;
+
+    const selectionStart = input.selectionStart ?? 0;
+    const selectionEnd = input.selectionEnd ?? selectionStart;
+
+    if (selectionStart !== selectionEnd) {
+        const overlaps = ranges.filter(range => selectionStart < range.end && selectionEnd > range.start);
+        if (!overlaps.length) return;
+        event.preventDefault();
+        removeTokenRangesFromInput(input, overlaps, selectionStart);
+        return;
+    }
+
+    const matchedRange = ranges.find(range => {
+        if (event.key === 'Backspace') {
+            return selectionStart > range.start && selectionStart <= range.end;
+        }
+        return selectionStart >= range.start && selectionStart < range.end;
+    });
+    if (!matchedRange) return;
+
+    event.preventDefault();
+    removeTokenRangesFromInput(input, [matchedRange], matchedRange.start);
+}
+
+function insertTokenAtCursor(input, token) {
+    if (!input || !token) return;
+    const start = input.selectionStart ?? input.value.length;
+    const end = input.selectionEnd ?? start;
+    const before = input.value.slice(0, start);
+    const after = input.value.slice(end);
+    const leftSpacer = before && !/\s$/.test(before) ? ' ' : '';
+    const rightSpacer = after && !/^\s/.test(after) ? ' ' : '';
+    const insertValue = `${leftSpacer}${token}${rightSpacer}`;
+
+    input.value = `${before}${insertValue}${after}`;
+    const nextCaret = before.length + insertValue.length;
+    input.setSelectionRange(nextCaret, nextCaret);
+}
+
+function deriveNamePartsFromFilename(filename) {
+    const basename = String(filename || '').split('/').pop() || '';
+    const dotIndex = basename.lastIndexOf('.');
+    const base = dotIndex >= 0 ? basename.slice(0, dotIndex) : basename;
+    const trimmedBase = base.trim();
+    if (!trimmedBase) return { firstName: '', surname: '' };
+
+    const underscoreIndex = trimmedBase.lastIndexOf('_');
+    if (underscoreIndex !== -1) {
+        const afterUnderscore = trimmedBase.slice(underscoreIndex + 1).trim();
+        if (afterUnderscore) {
+            const nameParts = afterUnderscore.split(/\s+/).filter(Boolean);
+            if (nameParts.length >= 2) {
+                return {
+                    firstName: nameParts[nameParts.length - 1],
+                    surname: nameParts.slice(0, -1).join(' ')
+                };
+            }
+            return { firstName: '', surname: nameParts[0] || '' };
+        }
+    }
+
+    const parts = trimmedBase.split(/[.\s_-]+/).filter(Boolean);
+    if (parts.length === 0) return { firstName: '', surname: '' };
+    if (parts.length === 1) return { firstName: '', surname: parts[0] };
+    return {
+        firstName: parts[0],
+        surname: parts[parts.length - 1]
+    };
+}
+
+function deriveNamePartsFromEmail(email) {
+    const localPart = String(email || '').split('@')[0] || '';
+    if (!localPart) return { firstName: '', surname: '' };
+    if (!/[._-]/.test(localPart)) return { firstName: '', surname: '' };
+    const parts = localPart.split(/[._-]+/).filter(Boolean);
+    if (parts.length === 0) return { firstName: '', surname: '' };
+    if (parts.length === 1) return { firstName: '', surname: parts[0] };
+    return {
+        firstName: parts[0],
+        surname: parts[parts.length - 1]
+    };
+}
+
+function getSdRecipientNameParts(job) {
+    const fromEmail = deriveNamePartsFromEmail(job?.to_email);
+    if (fromEmail.firstName || fromEmail.surname) return fromEmail;
+    return deriveNamePartsFromFilename(job?.file?.name || job?.file_path);
+}
+
+function buildSdRecipientSubject(template, job) {
+    const normalizedTemplate = normalizeSpaces(template);
+    if (!normalizedTemplate) return '';
+    if (!hasPersonalizationToken(normalizedTemplate)) return normalizedTemplate;
+
+    const { firstName, surname } = getSdRecipientNameParts(job);
+    const values = {
+        [PERSONALIZATION_FIELDS.surname.token]: surname || '',
+        [PERSONALIZATION_FIELDS.first_name.token]: firstName || ''
+    };
+    let result = String(normalizedTemplate);
+    Object.entries(values).forEach(([token, value]) => {
+        result = result.replaceAll(token, value);
+    });
+    return normalizeSpaces(result);
+}
+
+function getSdSubjectTemplate() {
+    return String(getSdSubjectInput()?.value || '');
+}
+
+function refreshSdJobSubjects(force = false) {
+    const template = getSdSubjectTemplate();
+    currentJobs.forEach(job => {
+        if (!force && job.subjectEdited) return;
+        job.subject = buildSdRecipientSubject(template, job);
+        if (force) job.subjectEdited = false;
+    });
+}
+
+function normalizeEmail(value) {
+    return String(value || '').trim().toLowerCase();
+}
+
+function isValidEmail(value) {
+    if (!value) return false;
+    const trimmed = String(value).trim();
+    if (!trimmed) return false;
+    return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed);
+}
+
+function getEmailVerificationState(email) {
+    if (!isValidEmail(email)) return 'invalid';
+    return emailVerificationStatuses.get(normalizeEmail(email)) || 'checking';
+}
+
+function getVerificationPresentation(email) {
+    const state = getEmailVerificationState(email);
+    if (state === 'verified') {
+        return {
+            inputClass: 'email-verified',
+            iconType: 'verified',
+        };
+    }
+    if (state === 'unverified') {
+        return {
+            inputClass: 'email-unverified',
+            iconType: 'unverified',
+        };
+    }
+    if (state === 'checking') {
+        return {
+            inputClass: 'email-checking',
+            iconType: 'checking',
+        };
+    }
+    return {
+        inputClass: 'email-unverified',
+        iconType: 'unverified',
+    };
+}
+
+function areJobEmailsValid() {
+    return currentJobs.every(job => isValidEmail(job.to_email));
+}
+
+function areJobEmailsVerified() {
+    return currentJobs.every(job => getEmailVerificationState(job.to_email) === 'verified');
+}
+
+function areJobSubjectsValid() {
+    return currentJobs.every(job => normalizeSpaces(job.subject).length > 0);
+}
+
+function requestEmailVerificationStatusUpdate() {
+    if (emailVerificationFetchTimeout) clearTimeout(emailVerificationFetchTimeout);
+    emailVerificationFetchTimeout = setTimeout(fetchEmailVerificationStatuses, 150);
+}
+
+async function fetchEmailVerificationStatuses() {
+    if (!isActive) return;
+
+    const requestedEmails = Array.from(new Set(
+        currentJobs
+            .map(job => normalizeEmail(job.to_email))
+            .filter(email => isValidEmail(email))
+    ));
+
+    if (!requestedEmails.length) {
+        if (emailVerificationStatuses.size > 0) {
+            emailVerificationStatuses = new Map();
+            renderRecipients();
+        }
+        return;
+    }
+
+    const requestedSet = new Set(requestedEmails);
+    emailVerificationStatuses.forEach((_status, email) => {
+        if (!requestedSet.has(email)) {
+            emailVerificationStatuses.delete(email);
+        }
+    });
+
+    requestedEmails.forEach(email => {
+        if (!emailVerificationStatuses.has(email)) {
+            emailVerificationStatuses.set(email, 'checking');
+        }
+    });
+
+    renderRecipients();
+
+    const requestId = ++emailVerificationRequestSeq;
+    try {
+        const res = await fetch(`${API_URL}/verified-emails/check`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ emails: requestedEmails })
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+
+        const data = await res.json();
+        if (!isActive || requestId !== emailVerificationRequestSeq) return;
+
+        const statuses = data.statuses || {};
+        requestedEmails.forEach(email => {
+            emailVerificationStatuses.set(email, statuses[email] ? 'verified' : 'unverified');
+        });
+    } catch (err) {
+        console.error('Failed to check verified emails:', err);
+        if (!isActive || requestId !== emailVerificationRequestSeq) return;
+        requestedEmails.forEach(email => {
+            if (emailVerificationStatuses.get(email) === 'checking') {
+                emailVerificationStatuses.set(email, 'unverified');
+            }
+        });
+    }
+
+    renderRecipients();
+}
+
+async function verifyEmailAddress(email) {
+    const normalized = normalizeEmail(email);
+    if (!isValidEmail(normalized)) {
+        showToast("Podaj prawidłowy email.", "warning");
+        return;
+    }
+
+    emailVerificationRequestSeq += 1;
+    if (emailVerificationFetchTimeout) {
+        clearTimeout(emailVerificationFetchTimeout);
+        emailVerificationFetchTimeout = null;
+    }
+
+    try {
+        const res = await fetch(`${API_URL}/verified-emails`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ email: normalized })
+        });
+
+        if (!res.ok) {
+            const errData = await res.json().catch(() => ({}));
+            throw new Error(errData.detail || "Nie udało się zweryfikować emaila");
+        }
+
+        emailVerificationStatuses.set(normalized, 'verified');
+        renderRecipients();
+        showToast("Email został zweryfikowany.", "success");
+        window.dispatchEvent(new CustomEvent('verified-emails:changed'));
+    } catch (err) {
+        console.error(err);
+        showToast("Błąd: " + err.message, "error");
+    }
+}
+
+function hydrateJobsFromCampaign(campaign, jobs) {
+    const template = normalizeSpaces(campaign?.subject || '');
+    return (jobs || []).map(job => {
+        const next = { ...job };
+        const storedSubject = normalizeSpaces(next.subject || '');
+        const generatedSubject = buildSdRecipientSubject(template, next);
+        if (storedSubject) {
+            next.subject = storedSubject;
+            next.subjectEdited = storedSubject !== generatedSubject;
+        } else {
+            next.subject = generatedSubject;
+            next.subjectEdited = false;
+        }
+        return next;
+    });
 }
 
 function formatSdUnitValue(value) {
@@ -323,9 +740,15 @@ export async function init() {
     sdOriginalCampaign = null;
     sdOriginalJobs = [];
     sdOriginalScheduledDate = null;
+    emailVerificationStatuses = new Map();
+    emailVerificationRequestSeq = 0;
     if (delayFetchTimeout) {
         clearTimeout(delayFetchTimeout);
         delayFetchTimeout = null;
+    }
+    if (emailVerificationFetchTimeout) {
+        clearTimeout(emailVerificationFetchTimeout);
+        emailVerificationFetchTimeout = null;
     }
     window.initialAutoEditDone = false;
     updateSdFileListLabel();
@@ -358,6 +781,10 @@ export function destroy() {
     if (delayFetchTimeout) {
         clearTimeout(delayFetchTimeout);
         delayFetchTimeout = null;
+    }
+    if (emailVerificationFetchTimeout) {
+        clearTimeout(emailVerificationFetchTimeout);
+        emailVerificationFetchTimeout = null;
     }
     runCleanup();
 }
@@ -416,22 +843,31 @@ function setupSdFileHandling() {
 function handleSdFiles(files) {
     if (!sdEditMode) return;
 
+    const subjectTemplate = getSdSubjectTemplate();
     const newJobs = Array.from(files).map(file => ({
         id: `temp-${Date.now()}-${Math.random().toString(36).slice(2)}`,
         to_email: '',
+        subject: '',
+        subjectEdited: false,
         file_path: file.name,
         status: 'pending',
         isTemp: true,
         file: file
     }));
 
+    newJobs.forEach(job => {
+        job.subject = buildSdRecipientSubject(subjectTemplate, job);
+    });
+
     currentJobs = currentJobs.concat(newJobs);
     renderRecipients();
     fetchSdDelays(true);
+    requestEmailVerificationStatusUpdate();
 
     // Try to suggest emails based on filenames (best-effort)
     suggestEmailsForFiles(newJobs).then(() => {
         renderRecipients();
+        requestEmailVerificationStatusUpdate();
     });
 }
 
@@ -451,6 +887,37 @@ function initQuill() {
 }
 
 function setupActions() {
+    const subjectInput = getSdSubjectInput();
+    const personalizationTokenButtons = getSdPersonalizationTokenButtons();
+
+    addGlobalListener(window, 'verified-emails:changed', () => {
+        requestEmailVerificationStatusUpdate();
+    });
+
+    if (subjectInput) {
+        subjectInput.addEventListener('keydown', handleSdSubjectTokenDeletion);
+        subjectInput.addEventListener('input', () => {
+            // When campaign subject changes, regenerate recipient subjects for all jobs.
+            // This keeps scheduled edit behavior aligned with personalization expectations.
+            refreshSdJobSubjects(true);
+            renderRecipients();
+        });
+    }
+
+    if (personalizationTokenButtons.length) {
+        personalizationTokenButtons.forEach(button => {
+            button.addEventListener('click', () => {
+                if (!subjectInput || button.disabled) return;
+                const token = button.dataset.token;
+                if (!PERSONALIZATION_TOKENS.includes(token)) return;
+                insertTokenAtCursor(subjectInput, token);
+
+                subjectInput.focus();
+                dispatchSubjectInputEvent(subjectInput);
+            });
+        });
+    }
+
     // CANCEL CAMPAIGN (DELETE)
     document.getElementById("btn-cancel-scheduled").onclick = () => {
         showConfirmation("Anulowanie wysyłki", "Czy na pewno chcesz anulować całą wysyłkę?", async () => {
@@ -663,9 +1130,10 @@ async function loadScheduledDetails(campaignId) {
         syncSdIntervalInputs();
 
         // Save jobs and render
-        currentJobs = jobs || [];
+        currentJobs = hydrateJobsFromCampaign(campaign, jobs);
         cachedDelays = []; // Clear cache to force hydration from DB
         fetchSdDelays(); // This will trigger renderRecipients
+        requestEmailVerificationStatusUpdate();
 
 
         // If edit param was present and we are not in edit mode yet, toggle it.
@@ -776,6 +1244,7 @@ function renderRecipients() {
     updateSdFileListLabel();
     const container = document.getElementById("sd-file-list-container");
     if (!container) return;
+    const focusState = captureFocusedJobInput(container);
     if (!currentJobs || currentJobs.length === 0) {
         container.innerHTML = "<p>Brak odbiorców.</p>";
         return;
@@ -784,13 +1253,44 @@ function renderRecipients() {
     const activeTile = document.querySelector('.schedule-mode-tile.active');
     const sendMode = activeTile ? activeTile.dataset.mode : (currentCampaign?.send_mode || 'at_once');
 
-    let html = '<table class="file-list-table"><tbody>';
+    const warningIconSvg = `
+        <svg viewBox="0 0 20 20" aria-hidden="true">
+            <path d="M10 2.5 18 17.5H2L10 2.5z" fill="#ef4444"></path>
+            <path d="M10 7v5" stroke="#ffffff" stroke-width="2" stroke-linecap="round"></path>
+            <circle cx="10" cy="14.5" r="1.1" fill="#ffffff"></circle>
+        </svg>
+    `;
+    const checkIconSvg = `
+        <svg viewBox="0 0 20 20" aria-hidden="true">
+            <circle cx="10" cy="10" r="8" fill="#22c55e"></circle>
+            <path d="M6 10.2l2.4 2.4L14 7" stroke="#ffffff" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"></path>
+        </svg>
+    `;
+
+    let html = `<table class="file-list-table">
+        <thead>
+            <tr>
+                <th class="col-name">Plik</th>
+                <th class="col-subject">Spersonalizowany tytuł</th>
+                <th class="col-email">Email</th>
+                <th class="col-action">Akcje</th>
+            </tr>
+        </thead>
+        <tbody>`;
 
     currentJobs.forEach((job, idx) => {
         const filename = job.file_path ? job.file_path.split('/').pop() : 'Plik';
         const isEditable = sdEditMode;
         const jobIdLiteral = (typeof job.id === 'number') ? job.id : `'${job.id}'`;
-        // Logic: if edit mode, inputs enabled. Delete buttons visible.
+        const verification = getVerificationPresentation(job.to_email);
+        const subjectValue = normalizeSpaces(job.subject || '');
+        const statusIcon = verification.iconType === 'verified'
+            ? `<span class="email-status-indicator verified" title="Email zweryfikowany">${checkIconSvg}</span>`
+            : verification.iconType === 'checking'
+                ? `<span class="email-status-indicator checking" title="Sprawdzanie statusu"><span class="email-status-spinner"></span></span>`
+                : isEditable
+                    ? `<button type="button" class="email-status-btn unverified" onclick="verifyJobEmail(${jobIdLiteral})" title="Zweryfikuj email">${warningIconSvg}</button>`
+                    : `<span class="email-status-indicator unverified" title="Email niezweryfikowany">${warningIconSvg}</span>`;
 
         html += `
         <tr id="job-${job.id}" class="${job.status === 'uploading' ? 'uploading' : ''}">
@@ -803,10 +1303,21 @@ function renderRecipients() {
                     <span class="badge ${getBadgeStatusClass(job.status)} ms-2">${job.status}</span>
                 </div>
             </td>
+            <td class="col-subject">
+                <input type="text" class="file-subject-input" value="${escapeHTML(subjectValue)}"
+                    data-job-id="${escapeHTML(String(job.id))}"
+                    placeholder="Temat..."
+                    ${isEditable ? '' : 'readonly'}
+                    oninput="updateJobSubject(${jobIdLiteral}, this.value)">
+            </td>
             <td class="col-email">
-                <input type="email" class="file-email-input" value="${escapeHTML(job.to_email)}" 
-                       ${isEditable ? '' : 'readonly'} 
-                       onchange="updateJobEmail(${jobIdLiteral}, this.value)">
+                <div class="email-action-wrap">
+                    ${statusIcon}
+                    <input type="email" class="file-email-input ${verification.inputClass}" value="${escapeHTML(job.to_email || '')}" 
+                        data-job-id="${escapeHTML(String(job.id))}"
+                        ${isEditable ? '' : 'readonly'} 
+                        oninput="updateJobEmail(${jobIdLiteral}, this.value)">
+                </div>
             </td>
             <td class="col-action">
                 ${isEditable ? `
@@ -829,7 +1340,7 @@ function renderRecipients() {
 
             html += `
             <tr class="delay-separator-row">
-                <td colspan="3" class="delay-separator-cell">
+                <td colspan="4" class="delay-separator-cell">
                     <div class="delay-content">
                         <span class="delay-icon">⏱</span>
                         <span class="delay-label">Czekaj</span>
@@ -843,6 +1354,47 @@ function renderRecipients() {
 
     html += '</tbody></table>';
     container.innerHTML = html;
+    restoreFocusedJobInput(container, focusState);
+}
+
+function captureFocusedJobInput(container) {
+    if (!container) return null;
+    const active = document.activeElement;
+    if (!(active instanceof HTMLInputElement)) return null;
+    if (!container.contains(active)) return null;
+    if (!active.classList.contains('file-email-input') && !active.classList.contains('file-subject-input')) {
+        return null;
+    }
+
+    const jobId = active.dataset.jobId;
+    if (!jobId) return null;
+
+    return {
+        jobId,
+        inputType: active.classList.contains('file-email-input') ? 'email' : 'subject',
+        selectionStart: active.selectionStart,
+        selectionEnd: active.selectionEnd,
+    };
+}
+
+function restoreFocusedJobInput(container, focusState) {
+    if (!container || !focusState?.jobId) return;
+    const inputClass = focusState.inputType === 'subject' ? 'file-subject-input' : 'file-email-input';
+    const target = Array.from(container.querySelectorAll(`input.${inputClass}`))
+        .find(input => input.dataset.jobId === focusState.jobId);
+    if (!(target instanceof HTMLInputElement)) return;
+
+    target.focus();
+    if (typeof focusState.selectionStart === 'number' && typeof focusState.selectionEnd === 'number') {
+        const max = target.value.length;
+        const nextStart = Math.min(focusState.selectionStart, max);
+        const nextEnd = Math.min(focusState.selectionEnd, max);
+        try {
+            target.setSelectionRange(nextStart, nextEnd);
+        } catch (_err) {
+            // Some input types/browsers may reject setSelectionRange.
+        }
+    }
 }
 
 function getBadgeStatusClass(status) {
@@ -856,14 +1408,52 @@ window.removeJob = async (id) => {
     showConfirmation("Usuwanie adresata", "Czy na pewno usunąć tego adresata?", () => {
         currentJobs = currentJobs.filter(j => j.id !== id);
         fetchSdDelays(true); // Recalculate and render
+        requestEmailVerificationStatusUpdate();
         showToast("Usunięto z listy (zapisz zmiany)", "success");
     });
 };
 
-window.updateJobEmail = async (id, newEmail) => {
+window.updateJobEmail = (id, newEmail) => {
     if (!sdEditMode) return;
     const job = currentJobs.find(j => j.id === id);
-    if (job) job.to_email = newEmail;
+    if (job) {
+        job.to_email = newEmail;
+        const template = getSdSubjectTemplate();
+        if (!job.subjectEdited && hasPersonalizationToken(template)) {
+            job.subject = buildSdRecipientSubject(template, job);
+        }
+    }
+    renderRecipients();
+    requestEmailVerificationStatusUpdate();
+};
+
+window.updateJobSubject = (id, newSubject) => {
+    if (!sdEditMode) return;
+    const job = currentJobs.find(j => j.id === id);
+    if (!job) return;
+    job.subject = newSubject;
+    job.subjectEdited = true;
+};
+
+window.verifyJobEmail = (id) => {
+    if (!sdEditMode) return;
+    const job = currentJobs.find(j => j.id === id);
+    if (!job) return;
+
+    const email = normalizeEmail(job.to_email);
+    if (!isValidEmail(email)) {
+        showToast("Podaj poprawny email przed weryfikacją.", "warning");
+        return;
+    }
+
+    showConfirmation(
+        "Weryfikacja emaila",
+        `Czy dodać <strong>${escapeHTML(email)}</strong> do zweryfikowanych maili?`,
+        async () => {
+            await verifyEmailAddress(email);
+        },
+        { allowHtml: true }
+    );
 };
 
 function snapshotOriginalState() {
@@ -887,6 +1477,10 @@ function setEditMode(enabled) {
     readOnlyEls.forEach(id => {
         const el = document.getElementById(id);
         if (el) el.readOnly = !sdEditMode;
+    });
+
+    getSdPersonalizationTokenButtons().forEach(btn => {
+        btn.disabled = !sdEditMode;
     });
 
     quillScheduledDetails.enable(sdEditMode);
@@ -972,13 +1566,34 @@ async function saveScheduledChanges() {
     }
 
     const bodyContent = quillScheduledDetails.root.innerHTML;
-    const subject = document.getElementById("sd-subject").value;
+    const subject = normalizeSpaces(document.getElementById("sd-subject").value);
     const cc_emails = document.getElementById("sd-cc-emails").value;
+
+    if (!subject) {
+        showToast("Uzupełnij temat wiadomości.", "warning");
+        return;
+    }
+    if (!areJobEmailsValid()) {
+        showToast("Każdy odbiorca musi mieć poprawny adres email.", "warning");
+        return;
+    }
+    if (!areJobEmailsVerified()) {
+        showToast("Wszystkie adresy muszą być zweryfikowane przed zapisem.", "warning");
+        return;
+    }
+    if (!areJobSubjectsValid()) {
+        showToast("Każdy odbiorca musi mieć temat wiadomości.", "warning");
+        return;
+    }
 
     const activeTile = document.querySelector('.schedule-mode-tile.active');
     const sendMode = activeTile ? activeTile.dataset.mode : 'at_once';
 
-    const draftJobs = currentJobs.slice();
+    const draftJobs = currentJobs.map(job => ({
+        ...job,
+        to_email: normalizeEmail(job.to_email),
+        subject: normalizeSpaces(job.subject || '')
+    }));
     const originalJobs = sdOriginalJobs && sdOriginalJobs.length ? sdOriginalJobs : [];
     const originalById = new Map(originalJobs.map(j => [j.id, j]));
 
@@ -989,12 +1604,23 @@ async function saveScheduledChanges() {
         .filter(j => !existingJobs.some(c => c.id === j.id))
         .map(j => j.id);
 
-    const emailUpdates = existingJobs
+    const jobUpdates = existingJobs
         .filter(j => {
             const orig = originalById.get(j.id);
-            return orig && (orig.to_email || '') !== (j.to_email || '');
+            if (!orig) return false;
+            const emailChanged = normalizeEmail(orig.to_email || '') !== normalizeEmail(j.to_email || '');
+            const subjectChanged = normalizeSpaces(orig.subject || '') !== normalizeSpaces(j.subject || '');
+            return emailChanged || subjectChanged;
         })
-        .map(j => ({ id: j.id, to_email: j.to_email }));
+        .map(j => {
+            const orig = originalById.get(j.id);
+            const emailChanged = normalizeEmail(orig?.to_email || '') !== normalizeEmail(j.to_email || '');
+            const subjectChanged = normalizeSpaces(orig?.subject || '') !== normalizeSpaces(j.subject || '');
+            const payload = { id: j.id };
+            if (emailChanged) payload.to_email = j.to_email;
+            if (subjectChanged) payload.subject = j.subject;
+            return payload;
+        });
 
     const originalDate = sdOriginalScheduledDate
         || (currentCampaign?.scheduled_for ? new Date(currentCampaign.scheduled_for) : null);
@@ -1041,13 +1667,14 @@ async function saveScheduledChanges() {
             }));
         }
 
-        // Apply email updates
-        if (emailUpdates.length) {
-            await Promise.all(emailUpdates.map(async job => {
-                const emailForm = new FormData();
-                emailForm.append("to_email", job.to_email);
-                const res = await fetch(`${API_URL}/jobs/${job.id}`, { method: 'PUT', body: emailForm });
-                await ensureOk(res, "Błąd zapisu adresu email");
+        // Apply recipient updates (email + per-recipient subject)
+        if (jobUpdates.length) {
+            await Promise.all(jobUpdates.map(async job => {
+                const updateForm = new FormData();
+                if (job.to_email !== undefined) updateForm.append("to_email", job.to_email);
+                if (job.subject !== undefined) updateForm.append("subject", job.subject);
+                const res = await fetch(`${API_URL}/jobs/${job.id}`, { method: 'PUT', body: updateForm });
+                await ensureOk(res, "Błąd zapisu odbiorcy");
             }));
         }
 
@@ -1055,6 +1682,7 @@ async function saveScheduledChanges() {
         if (newJobs.length) {
             const filesForm = new FormData();
             const fileEmails = {};
+            const fileSubjects = {};
             let hasFiles = false;
 
             newJobs.forEach(job => {
@@ -1064,11 +1692,17 @@ async function saveScheduledChanges() {
                 if (job.to_email) {
                     fileEmails[job.file.name] = job.to_email;
                 }
+                if (job.subject) {
+                    fileSubjects[job.file.name] = job.subject;
+                }
             });
 
             if (hasFiles) {
                 if (Object.keys(fileEmails).length) {
                     filesForm.append("file_emails", JSON.stringify(fileEmails));
+                }
+                if (Object.keys(fileSubjects).length) {
+                    filesForm.append("file_subjects", JSON.stringify(fileSubjects));
                 }
                 const res = await fetch(`${API_URL}/campaigns/${currentId}/files`, {
                     method: 'POST',
@@ -1173,10 +1807,14 @@ async function suggestEmailsForFiles(newJobs) {
         const res = await fetch(`${API_URL}/parse-emails?${params.toString()}`, { method: 'POST' });
         if (!res.ok) return;
         const data = await res.json();
+        const template = getSdSubjectTemplate();
         newJobs.forEach(job => {
             const name = job.file?.name || job.file_path;
             if (name && data[name]) {
                 job.to_email = data[name];
+                if (!job.subjectEdited && hasPersonalizationToken(template)) {
+                    job.subject = buildSdRecipientSubject(template, job);
+                }
             }
         });
     } catch (e) {
@@ -1228,5 +1866,6 @@ function restoreFromSnapshot() {
     syncSdIntervalInputs();
 
     fetchSdDelays();
+    requestEmailVerificationStatusUpdate();
     return true;
 }

@@ -186,7 +186,7 @@ def send_smtp(msg: EmailMessage):
 
 def build_message(job: dict, campaign: dict) -> EmailMessage:
     msg = EmailMessage()
-    msg["Subject"] = campaign["subject"]
+    msg["Subject"] = job.get("subject") or campaign["subject"]
     msg["From"] = SMTP_FROM
     msg["To"] = job["to_email"]
     if campaign.get("cc_emails"):
@@ -467,7 +467,7 @@ def process_campaign(campaign_id: int) -> None:
                 SET status='sending', attempts=attempts+1, last_error=NULL, last_attempt_at=NOW()
                 WHERE id=:id AND status IN ('queued', 'pending')
                   AND EXISTS (SELECT 1 FROM campaign WHERE id=:cid AND status='running')
-                RETURNING id, to_email, file_path, attempts
+                RETURNING id, to_email, subject, file_path, attempts
             """), {"id": int(next_job_id), "cid": campaign_id}).mappings().fetchone()
 
             if not job:

@@ -32,7 +32,8 @@ export function escapeHTML(str) {
 }
 
 // Confirmation Modal Function
-export function showConfirmation(title, message, onConfirm) {
+export function showConfirmation(title, message, onConfirm, options = {}) {
+    const allowHtml = options?.allowHtml === true;
     const modalIds = ['confirmation-modal'];
     // We need to ensure the modal exists in the DOM. 
     // Since we are moving to multi-page, we might need to inject it or assume it's in the layout.
@@ -68,7 +69,11 @@ export function showConfirmation(title, message, onConfirm) {
     const btnCancel = document.getElementById("btn-confirm-cancel");
 
     titleEl.innerText = title;
-    msgEl.innerText = message;
+    if (allowHtml) {
+        msgEl.innerHTML = message;
+    } else {
+        msgEl.innerText = message;
+    }
     modal.classList.remove("hidden");
 
     // Clean listeners by cloning

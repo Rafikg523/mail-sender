@@ -43,7 +43,15 @@
                             <form id="sd-form-campaign">
 
                                 <div class="form-group">
-                                    <label>Tytuł Wiadomości</label>
+                                    <div class="subject-label-row">
+                                        <label for="sd-subject">Tytuł Wiadomości</label>
+                                        <div class="subject-personalization-toggle" id="sd-subject-token-buttons">
+                                            <button type="button" class="subject-token-btn" disabled
+                                                data-token="[imie]">Imię</button>
+                                            <button type="button" class="subject-token-btn" disabled
+                                                data-token="[nazwisko]">Nazwisko</button>
+                                        </div>
+                                    </div>
                                     <input type="text" name="subject" id="sd-subject" required
                                         placeholder="Wpisz temat wiadomości..." readonly>
                                 </div>

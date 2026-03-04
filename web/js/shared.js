@@ -3,10 +3,11 @@ import { API_URL } from './utils.js';
 export async function fetchConfig() {
     try {
         const res = await fetch(`${API_URL}/config`);
-        if (res.ok) {
-            const data = await res.json();
-            return data;
+        if (!res.ok) {
+            throw new Error(`Failed to fetch config (${res.status})`);
         }
+        const data = await res.json();
+        return data;
     } catch (err) {
         console.error("Failed to fetch config", err);
     }
@@ -16,7 +17,13 @@ export async function fetchConfig() {
 export async function updateScheduledBadge() {
     try {
         const res = await fetch(`${API_URL}/scheduler/jobs`);
+        if (!res.ok) {
+            throw new Error(`Failed to fetch scheduler jobs (${res.status})`);
+        }
         const jobs = await res.json();
+        if (!Array.isArray(jobs)) {
+            throw new Error("Invalid scheduler jobs payload");
+        }
         const pendingCount = jobs.filter(j => j.status === 'scheduled').length;
         const badge = document.getElementById("scheduled-count-badge");
         if (badge) {

@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="pl">
+
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Mail Sender - Maile zweryfikowane</title>
+    <link rel="icon" href="logo.png">
+
+    <!-- Fonts -->
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+
+    <link rel="stylesheet" href="style.css">
+</head>
+
+<body>
+
+    <div class="app-container">
+        <app-sidebar active="verifiedEmails"></app-sidebar>
+
+        <main class="main-content">
+            <div id="view-verified-emails">
+                <div class="verified-emails-header">
+                    <h1>Maile zweryfikowane</h1>
+                    <button type="button" id="btn-refresh-verified-emails" class="btn btn-outline">Odśwież</button>
+                </div>
+
+                <p class="verified-emails-meta">
+                    Łącznie: <strong id="verified-emails-count">0</strong>
+                </p>
+
+                <div class="card">
+                    <div class="table-container">
+                        <table id="verified-emails-table">
+                            <thead>
+                                <tr>
+                                    <th style="width: 72px;">#</th>
+                                    <th>Email</th>
+                                    <th style="width: 240px;">Dodano</th>
+                                    <th style="width: 140px;">Akcje</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <tr>
+                                    <td colspan="4" class="verified-emails-placeholder">Ładowanie listy...</td>
+                                </tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
+        </main>
+    </div>
+
+    <script type="module" src="./components/sidebar.js"></script>
+    <script type="module" src="./js/router.js"></script>
+</body>
+
+</html>

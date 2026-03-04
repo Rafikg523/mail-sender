@@ -11,13 +11,20 @@ const ROUTES = [
         key: 'newCampaign',
         nav: 'newCampaign',
         module: './new_campaign.js',
-        requiresQuill: true
+        requiresQuill: false
     },
     {
         paths: ['/campaign_details.html'],
         key: 'campaignDetails',
         nav: 'dashboard',
         module: './campaign_details.js',
+        requiresQuill: false
+    },
+    {
+        paths: ['/verified_emails.html'],
+        key: 'verifiedEmails',
+        nav: 'verifiedEmails',
+        module: './verified_emails.js',
         requiresQuill: false
     },
     {

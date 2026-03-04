@@ -1,15 +1,27 @@
 import { API_URL, escapeHTML, showToast, showConfirmation } from './utils.js';
 import { updateScheduledBadge, fetchConfig } from './shared.js';
 
-let quill;
+let richEditor;
 let selectedFiles = [];
 let uploadQueue = [];
 let activeUploads = 0;
 const MAX_PARALLEL_UPLOADS = 3;
+const EDITOR_ELEMENT_ID = 'editor';
+const TINYMCE_JS = 'https://cdn.jsdelivr.net/npm/tinymce@7/tinymce.min.js';
+let tinymceLoadPromise = null;
+const PERSONALIZATION_FIELDS = Object.freeze({
+    surname: { token: '[nazwisko]' },
+    first_name: { token: '[imie]' }
+});
+const PERSONALIZATION_TOKENS = Object.values(PERSONALIZATION_FIELDS).map(field => field.token);
+const SIGNATURE_TEMPLATE_URL = './signatures/marcin_kowalski.html';
 let currentPresets = [];
 let modal, presetList, saveModal;
 let isActive = false;
 let cleanupTasks = [];
+let emailVerificationStatuses = new Map();
+let emailVerificationFetchTimeout = null;
+let emailVerificationRequestSeq = 0;
 
 // Inline Schedule State
 let scheduledDate = new Date();
@@ -58,7 +70,7 @@ export async function init() {
     uploadQueue = [];
     activeUploads = 0;
     currentPresets = [];
-    quill = null;
+    richEditor = null;
     modal = null;
     presetList = null;
     saveModal = null;
@@ -68,9 +80,18 @@ export async function init() {
         isValid: true,
         mode: null
     };
+    emailVerificationStatuses = new Map();
+    emailVerificationFetchTimeout = null;
+    emailVerificationRequestSeq = 0;
     resetScheduleDate();
 
-    initQuill();
+    try {
+        await initEditor();
+    } catch (err) {
+        console.error('Editor init failed', err);
+        showToast("Nie udało się załadować edytora wiadomości.", "error");
+        return;
+    }
     setupForms();
     setupInlineSchedule();
     setupPresets();
@@ -80,29 +101,132 @@ export async function init() {
 
 export function destroy() {
     isActive = false;
+    if (window.tinymce?.get(EDITOR_ELEMENT_ID)) {
+        window.tinymce.remove(`#${EDITOR_ELEMENT_ID}`);
+    }
+    richEditor = null;
     if (delayFetchTimeout) {
         clearTimeout(delayFetchTimeout);
         delayFetchTimeout = null;
     }
+    if (emailVerificationFetchTimeout) {
+        clearTimeout(emailVerificationFetchTimeout);
+        emailVerificationFetchTimeout = null;
+    }
     runCleanup();
 }
 
-function initQuill() {
-    quill = new Quill('#editor', {
-        theme: 'snow',
-        placeholder: 'Napisz treść wiadomości...',
-        modules: {
-            toolbar: [
-                [{ 'header': [1, 2, false] }],
-                ['bold', 'italic', 'underline', 'strike'],
-                [{ 'list': 'ordered' }, { 'list': 'bullet' }],
-                ['link', 'clean']
-            ]
+function ensureTinyMCEAssets() {
+    if (window.tinymce) return Promise.resolve();
+    if (tinymceLoadPromise) return tinymceLoadPromise;
+
+    tinymceLoadPromise = new Promise((resolve, reject) => {
+        const existing = document.querySelector(`script[src="${TINYMCE_JS}"]`);
+        if (existing) {
+            existing.addEventListener('load', () => resolve(), { once: true });
+            existing.addEventListener('error', () => reject(new Error('Failed to load TinyMCE')), { once: true });
+            return;
+        }
+
+        const script = document.createElement('script');
+        script.src = TINYMCE_JS;
+        script.async = true;
+        script.onload = () => resolve();
+        script.onerror = () => reject(new Error('Failed to load TinyMCE'));
+        document.head.appendChild(script);
+    });
+    return tinymceLoadPromise;
+}
+
+async function initEditor() {
+    await ensureTinyMCEAssets();
+    if (!window.tinymce) {
+        throw new Error('TinyMCE not available');
+    }
+
+    if (window.tinymce.get(EDITOR_ELEMENT_ID)) {
+        window.tinymce.remove(`#${EDITOR_ELEMENT_ID}`);
+    }
+
+    const editors = await window.tinymce.init({
+        selector: `#${EDITOR_ELEMENT_ID}`,
+        license_key: 'gpl',
+        min_height: 360,
+        max_height: 1200,
+        menubar: 'file edit view insert format table tools help',
+        branding: false,
+        promotion: false,
+        resize: false,
+        convert_urls: false,
+        relative_urls: false,
+        remove_script_host: false,
+        elementpath: false,
+        plugins: 'autoresize advlist autolink lists link image charmap preview searchreplace visualblocks code fullscreen insertdatetime table help wordcount',
+        toolbar: 'undo redo | blocks fontfamily fontsize | bold italic underline strikethrough forecolor backcolor | alignleft aligncenter alignright alignjustify | bullist numlist outdent indent | link image table | removeformat code fullscreen',
+        extended_valid_elements: '*[*]',
+        valid_children: '+body[style]',
+        content_style: 'body { font-family: Arial, sans-serif; font-size: 14px; line-height: 1.5; }',
+        setup: (editor) => {
+            editor.on('change keyup setcontent', () => {
+                applySendButtonState();
+            });
         }
     });
 
-    // populate datalist
+    richEditor = Array.isArray(editors) ? editors[0] : window.tinymce.get(EDITOR_ELEMENT_ID);
+    if (!richEditor) {
+        throw new Error('Editor init failed');
+    }
+
     setupCCHistory();
+}
+
+function getEditorText() {
+    if (!richEditor) return '';
+    return String(richEditor.getContent({ format: 'text' }) || '').replace(/\u00a0/g, ' ').trim();
+}
+
+function getEditorHtml() {
+    if (!richEditor) return '';
+    const html = String(richEditor.getContent({ format: 'html' }) || '').trim();
+    return html === '<p>&nbsp;</p>' ? '' : html;
+}
+
+function setEditorHtml(value) {
+    if (!richEditor) return;
+    richEditor.setContent(value || '');
+    richEditor.focus();
+    if (richEditor.selection?.select && richEditor.selection?.collapse && richEditor.getBody) {
+        richEditor.selection.select(richEditor.getBody(), true);
+        richEditor.selection.collapse(false);
+    }
+}
+
+async function insertCompanySignature() {
+    const currentHtml = getEditorHtml();
+    if (currentHtml.includes('marcin.kowalski@example.com')) {
+        showToast("Podpis jest już dodany.", "warning");
+        return;
+    }
+
+    try {
+        const res = await fetch(SIGNATURE_TEMPLATE_URL, { cache: 'no-store' });
+        if (!res.ok) {
+            throw new Error(`HTTP ${res.status}`);
+        }
+
+        const signatureHtml = (await res.text()).trim();
+        if (!signatureHtml) {
+            throw new Error("Pusty szablon podpisu");
+        }
+
+        const separator = currentHtml ? '<p><br></p>' : '';
+        setEditorHtml(`${currentHtml}${separator}${signatureHtml}`);
+        showToast("Podpis został wstawiony.", "success");
+    } catch (err) {
+        console.error('Signature insert failed', err);
+        showToast("Nie udało się wstawić podpisu.", "error");
+    }
 }
 
 async function setupCCHistory() {
@@ -127,6 +251,343 @@ async function saveCCHistory(emails) {
 
 /* --- Form & File Logic --- */
 
+function normalizeSpaces(value) {
+    return String(value || '').replace(/\s+/g, ' ').trim();
+}
+
+function getSubjectInput() {
+    return document.querySelector('input[name="subject"]');
+}
+
+function getPersonalizationTokenButtons() {
+    return Array.from(document.querySelectorAll('.subject-token-btn'));
+}
+
+function findPersonalizationToken(subject) {
+    const value = String(subject || '');
+    let matchedToken = null;
+    let matchedIndex = Infinity;
+    PERSONALIZATION_TOKENS.forEach(token => {
+        const idx = value.indexOf(token);
+        if (idx !== -1 && idx < matchedIndex) {
+            matchedToken = token;
+            matchedIndex = idx;
+        }
+    });
+    return matchedToken;
+}
+
+function hasPersonalizationToken(subject) {
+    return Boolean(findPersonalizationToken(subject));
+}
+
+function dispatchSubjectInputEvent(input) {
+    if (!input) return;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
+function findPersonalizationTokenRanges(value) {
+    const ranges = [];
+    PERSONALIZATION_TOKENS.forEach(token => {
+        let index = value.indexOf(token);
+        while (index !== -1) {
+            ranges.push({ token, start: index, end: index + token.length });
+            index = value.indexOf(token, index + token.length);
+        }
+    });
+    ranges.sort((a, b) => a.start - b.start);
+    return ranges;
+}
+
+function removeTokenRangesFromInput(input, ranges, cursorStart) {
+    if (!input || !ranges.length) return false;
+
+    let nextValue = input.value;
+    let nextCursor = cursorStart;
+    ranges
+        .slice()
+        .sort((a, b) => b.start - a.start)
+        .forEach(range => {
+            nextValue = `${nextValue.slice(0, range.start)}${nextValue.slice(range.end)}`;
+            if (nextCursor > range.start) {
+                nextCursor = Math.max(range.start, nextCursor - (range.end - range.start));
+            }
+        });
+
+    input.value = nextValue;
+    input.setSelectionRange(nextCursor, nextCursor);
+    dispatchSubjectInputEvent(input);
+    return true;
+}
+
+function handleSubjectTokenDeletion(event) {
+    if (event.key !== 'Backspace' && event.key !== 'Delete') return;
+
+    const input = event.target;
+    if (!(input instanceof HTMLInputElement)) return;
+
+    const value = input.value || '';
+    const ranges = findPersonalizationTokenRanges(value);
+    if (!ranges.length) return;
+
+    const selectionStart = input.selectionStart ?? 0;
+    const selectionEnd = input.selectionEnd ?? selectionStart;
+
+    if (selectionStart !== selectionEnd) {
+        const overlaps = ranges.filter(range => selectionStart < range.end && selectionEnd > range.start);
+        if (!overlaps.length) return;
+        event.preventDefault();
+        removeTokenRangesFromInput(input, overlaps, selectionStart);
+        return;
+    }
+
+    const matchedRange = ranges.find(range => {
+        if (event.key === 'Backspace') {
+            return selectionStart > range.start && selectionStart <= range.end;
+        }
+        return selectionStart >= range.start && selectionStart < range.end;
+    });
+    if (!matchedRange) return;
+
+    event.preventDefault();
+    removeTokenRangesFromInput(input, [matchedRange], matchedRange.start);
+}
+
+function insertTokenAtCursor(input, token) {
+    if (!input || !token) return;
+    const start = input.selectionStart ?? input.value.length;
+    const end = input.selectionEnd ?? start;
+    const before = input.value.slice(0, start);
+    const after = input.value.slice(end);
+    const leftSpacer = before && !/\s$/.test(before) ? ' ' : '';
+    const rightSpacer = after && !/^\s/.test(after) ? ' ' : '';
+    const insertValue = `${leftSpacer}${token}${rightSpacer}`;
+
+    input.value = `${before}${insertValue}${after}`;
+    const nextCaret = before.length + insertValue.length;
+    input.setSelectionRange(nextCaret, nextCaret);
+}
+
+function deriveNamePartsFromFilename(filename) {
+    const basename = String(filename || '').split('/').pop() || '';
+    const dotIndex = basename.lastIndexOf('.');
+    const base = dotIndex >= 0 ? basename.slice(0, dotIndex) : basename;
+    const trimmedBase = base.trim();
+    if (!trimmedBase) return { firstName: '', surname: '' };
+
+    const underscoreIndex = trimmedBase.lastIndexOf('_');
+    if (underscoreIndex !== -1) {
+        const afterUnderscore = trimmedBase.slice(underscoreIndex + 1).trim();
+        if (afterUnderscore) {
+            const nameParts = afterUnderscore.split(/\s+/).filter(Boolean);
+            if (nameParts.length >= 2) {
+                return {
+                    firstName: nameParts[nameParts.length - 1],
+                    surname: nameParts.slice(0, -1).join(' ')
+                };
+            }
+            return { firstName: '', surname: nameParts[0] || '' };
+        }
+    }
+
+    const parts = trimmedBase.split(/[.\s_-]+/).filter(Boolean);
+    if (parts.length === 0) return { firstName: '', surname: '' };
+    if (parts.length === 1) return { firstName: '', surname: parts[0] };
+    return {
+        firstName: parts[0],
+        surname: parts[parts.length - 1]
+    };
+}
+
+function deriveNamePartsFromEmail(email) {
+    const localPart = String(email || '').split('@')[0] || '';
+    if (!localPart) return { firstName: '', surname: '' };
+    const parts = localPart.split(/[._-]+/).filter(Boolean);
+    if (parts.length === 0) return { firstName: '', surname: '' };
+    if (parts.length === 1) return { firstName: '', surname: parts[0] };
+    return {
+        firstName: parts[0],
+        surname: parts[parts.length - 1]
+    };
+}
+
+function getRecipientNameParts(fileItem) {
+    const fromFile = deriveNamePartsFromFilename(fileItem?.file?.name);
+    if (fromFile.firstName || fromFile.surname) return fromFile;
+    return deriveNamePartsFromEmail(fileItem?.email);
+}
+
+function buildRecipientSubject(template, fileItem) {
+    if (!template) return '';
+    if (!hasPersonalizationToken(template)) return template;
+
+    const { firstName, surname } = getRecipientNameParts(fileItem);
+    const values = {
+        [PERSONALIZATION_FIELDS.surname.token]: surname || '',
+        [PERSONALIZATION_FIELDS.first_name.token]: firstName || ''
+    };
+    let result = String(template || '');
+    Object.entries(values).forEach(([token, value]) => {
+        result = result.replaceAll(token, value);
+    });
+
+    return normalizeSpaces(result);
+}
+
+function getSubjectTemplate() {
+    const subjectInput = getSubjectInput();
+    if (!subjectInput) return '';
+    return String(subjectInput.value || '');
+}
+
+function refreshFileSubjects(force = false) {
+    const template = getSubjectTemplate();
+    selectedFiles.forEach(fileItem => {
+        if (!force && fileItem.subjectEdited) return;
+        fileItem.subject = buildRecipientSubject(template, fileItem);
+        if (force) fileItem.subjectEdited = false;
+    });
+}
+
+function normalizeEmail(value) {
+    return String(value || '').trim().toLowerCase();
+}
+
+function getEmailVerificationState(email) {
+    if (!isValidEmail(email)) return 'invalid';
+    return emailVerificationStatuses.get(normalizeEmail(email)) || 'checking';
+}
+
+function getVerificationPresentation(email) {
+    const state = getEmailVerificationState(email);
+    if (state === 'verified') {
+        return {
+            inputClass: 'email-verified',
+            iconType: 'verified',
+        };
+    }
+    if (state === 'unverified') {
+        return {
+            inputClass: 'email-unverified',
+            iconType: 'unverified',
+        };
+    }
+    if (state === 'checking') {
+        return {
+            inputClass: 'email-checking',
+            iconType: 'checking',
+        };
+    }
+    return {
+        inputClass: 'email-unverified',
+        iconType: 'unverified',
+    };
+}
+
+function requestEmailVerificationStatusUpdate() {
+    if (emailVerificationFetchTimeout) clearTimeout(emailVerificationFetchTimeout);
+    emailVerificationFetchTimeout = setTimeout(fetchEmailVerificationStatuses, 150);
+}
+
+async function fetchEmailVerificationStatuses() {
+    if (!isActive) return;
+
+    const requestedEmails = Array.from(new Set(
+        selectedFiles
+            .map(file => normalizeEmail(file.email))
+            .filter(email => isValidEmail(email))
+    ));
+
+    if (requestedEmails.length === 0) {
+        if (emailVerificationStatuses.size > 0) {
+            emailVerificationStatuses = new Map();
+            renderFileListWithDelays();
+        } else {
+            applySendButtonState();
+        }
+        return;
+    }
+
+    const requestedSet = new Set(requestedEmails);
+    emailVerificationStatuses.forEach((_status, email) => {
+        if (!requestedSet.has(email)) {
+            emailVerificationStatuses.delete(email);
+        }
+    });
+    requestedEmails.forEach(email => {
+        if (!emailVerificationStatuses.has(email)) {
+            emailVerificationStatuses.set(email, 'checking');
+        }
+    });
+
+    renderFileListWithDelays();
+
+    const requestId = ++emailVerificationRequestSeq;
+    try {
+        const res = await fetch(`${API_URL}/verified-emails/check`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ emails: requestedEmails })
+        });
+        if (!res.ok) {
+            throw new Error(`HTTP ${res.status}`);
+        }
+
+        const data = await res.json();
+        if (!isActive || requestId !== emailVerificationRequestSeq) return;
+
+        const statuses = data.statuses || {};
+        requestedEmails.forEach(email => {
+            emailVerificationStatuses.set(email, statuses[email] ? 'verified' : 'unverified');
+        });
+    } catch (err) {
+        console.error('Failed to check verified emails:', err);
+        if (!isActive || requestId !== emailVerificationRequestSeq) return;
+        requestedEmails.forEach(email => {
+            if (emailVerificationStatuses.get(email) === 'checking') {
+                emailVerificationStatuses.set(email, 'unverified');
+            }
+        });
+    }
+
+    renderFileListWithDelays();
+}
+
+async function verifyEmailAddress(email) {
+    const normalized = normalizeEmail(email);
+    if (!isValidEmail(normalized)) {
+        showToast("Podaj prawidłowy email.", "warning");
+        return;
+    }
+
+    emailVerificationRequestSeq += 1;
+    if (emailVerificationFetchTimeout) {
+        clearTimeout(emailVerificationFetchTimeout);
+        emailVerificationFetchTimeout = null;
+    }
+
+    try {
+        const res = await fetch(`${API_URL}/verified-emails`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ email: normalized })
+        });
+
+        if (!res.ok) {
+            const errData = await res.json().catch(() => ({}));
+            throw new Error(errData.detail || "Nie udało się zweryfikować emaila");
+        }
+
+        emailVerificationStatuses.set(normalized, 'verified');
+        renderFileListWithDelays();
+        showToast("Email został zweryfikowany.", "success");
+        window.dispatchEvent(new CustomEvent('verified-emails:changed'));
+    } catch (err) {
+        console.error(err);
+        showToast("Błąd: " + err.message, "error");
+    }
+}
+
 function getFileCountLabel(count) {
     const mod10 = count % 10;
     const mod100 = count % 100;
@@ -145,10 +606,38 @@ function updateFileListLabel() {
 
 function setupForms() {
     const fileInput = document.getElementById("file-input");
-    const fileListContainer = document.getElementById("file-list-container");
     const dropArea = document.getElementById("drop-area");
+    const subjectInput = getSubjectInput();
+    const personalizationTokenButtons = getPersonalizationTokenButtons();
 
     updateFileListLabel();
+    refreshFileSubjects(true);
+    applySendButtonState();
+    addGlobalListener(window, 'verified-emails:changed', () => {
+        requestEmailVerificationStatusUpdate();
+    });
+
+    if (subjectInput) {
+        subjectInput.addEventListener('keydown', handleSubjectTokenDeletion);
+        subjectInput.addEventListener('input', () => {
+            refreshFileSubjects();
+            renderFileList();
+        });
+    }
+
+    if (personalizationTokenButtons.length) {
+        personalizationTokenButtons.forEach(button => {
+            button.addEventListener('click', () => {
+                if (!subjectInput) return;
+                const token = button.dataset.token;
+                if (!PERSONALIZATION_TOKENS.includes(token)) return;
+                insertTokenAtCursor(subjectInput, token);
+
+                subjectInput.focus();
+                dispatchSubjectInputEvent(subjectInput);
+            });
+        });
+    }
 
     if (dropArea) {
         ['dragenter', 'dragover', 'dragleave', 'drop'].forEach(eventName => {
@@ -198,8 +687,43 @@ function setupForms() {
 
     window.updateFileEmail = (id, newEmail) => {
         const f = selectedFiles.find(f => f.id === id);
-        if (f) f.email = newEmail;
+        if (f) {
+            f.email = newEmail;
+            const template = getSubjectTemplate();
+            if (!f.subjectEdited && hasPersonalizationToken(template)) {
+                f.subject = buildRecipientSubject(template, f);
+            }
+        }
+        renderFileList();
+    };
+
+    window.updateFileSubject = (id, newSubject) => {
+        const f = selectedFiles.find(f => f.id === id);
+        if (f) {
+            f.subject = newSubject;
+            f.subjectEdited = true;
+        }
         applySendButtonState();
+    };
+
+    window.verifyFileEmail = (id) => {
+        const fileItem = selectedFiles.find(f => f.id === id);
+        if (!fileItem) return;
+
+        const email = normalizeEmail(fileItem.email);
+        if (!isValidEmail(email)) {
+            showToast("Podaj poprawny email przed weryfikacją.", "warning");
+            return;
+        }
+
+        showConfirmation(
+            "Weryfikacja emaila",
+            `Czy dodać <strong>${escapeHTML(email)}</strong> do zweryfikowanych maili?`,
+            async () => {
+                await verifyEmailAddress(email);
+            },
+            { allowHtml: true }
+        );
     };
 
     document.getElementById("btn-send-campaign").addEventListener("click", () => {
@@ -209,17 +733,22 @@ function setupForms() {
 }
 
 function handleFiles(files) {
+    const subjectTemplate = getSubjectTemplate();
+
     Array.from(files).forEach(file => {
         const id = Date.now() + Math.random().toString(36).substring(7);
         const fileItem = {
             id,
             file,
             email: '',
+            subject: '',
+            subjectEdited: false,
             status: 'queued',
             progress: 0,
             uploadId: null,
             sha256: null
         };
+        fileItem.subject = buildRecipientSubject(subjectTemplate, fileItem);
         selectedFiles.push(fileItem);
         uploadQueue.push(fileItem);
     });
@@ -276,6 +805,10 @@ async function uploadSingleFile(fileItem) {
             fileItem.email = data.email;
             fileItem.uploadId = data.upload_id;
             fileItem.sha256 = data.sha256;
+            if (!fileItem.subjectEdited) {
+                const template = getSubjectTemplate();
+                fileItem.subject = buildRecipientSubject(template, fileItem);
+            }
             fileItem.status = 'uploaded';
             fileItem.progress = 100;
         } else {
@@ -537,6 +1070,47 @@ function renderFileList() {
     renderFileListWithDelays();
     // Then update
     requestDelayUpdate();
+    requestEmailVerificationStatusUpdate();
+}
+
+function captureFocusedFileInput(container) {
+    if (!container) return null;
+    const active = document.activeElement;
+    if (!(active instanceof HTMLInputElement)) return null;
+    if (!container.contains(active)) return null;
+    if (!active.classList.contains('file-email-input') && !active.classList.contains('file-subject-input')) {
+        return null;
+    }
+
+    const fileId = active.dataset.fileId;
+    if (!fileId) return null;
+
+    return {
+        fileId,
+        inputType: active.classList.contains('file-email-input') ? 'email' : 'subject',
+        selectionStart: active.selectionStart,
+        selectionEnd: active.selectionEnd,
+    };
+}
+
+function restoreFocusedFileInput(container, focusState) {
+    if (!container || !focusState?.fileId) return;
+    const inputClass = focusState.inputType === 'subject' ? 'file-subject-input' : 'file-email-input';
+    const target = Array.from(container.querySelectorAll(`input.${inputClass}`))
+        .find(input => input.dataset.fileId === focusState.fileId);
+    if (!(target instanceof HTMLInputElement)) return;
+
+    target.focus();
+    if (typeof focusState.selectionStart === 'number' && typeof focusState.selectionEnd === 'number') {
+        const max = target.value.length;
+        const nextStart = Math.min(focusState.selectionStart, max);
+        const nextEnd = Math.min(focusState.selectionEnd, max);
+        try {
+            target.setSelectionRange(nextStart, nextEnd);
+        } catch (_err) {
+            // Some input types/browsers may reject setSelectionRange.
+        }
+    }
 }
 
 function renderFileListWithDelays() {
@@ -544,6 +1118,7 @@ function renderFileListWithDelays() {
     updateFileListLabel();
     const container = document.getElementById("file-list-container");
     if (!container) return;
+    const focusState = captureFocusedFileInput(container);
     if (selectedFiles.length === 0) {
         container.innerHTML = "";
         applySendButtonState();
@@ -553,14 +1128,41 @@ function renderFileListWithDelays() {
     const sendMode = document.querySelector('.schedule-mode-tile.active')?.dataset.mode || 'at_once';
     let html = '';
 
-    html += `<table class="file-list-table"><tbody>`;
+    html += `<table class="file-list-table">
+        <thead>
+            <tr>
+                <th class="col-name">Plik</th>
+                <th class="col-subject">Spersonalizowany tytuł</th>
+                <th class="col-email">Email</th>
+            </tr>
+        </thead>
+        <tbody>`;
 
     selectedFiles.forEach((f, idx) => {
         const tickIcon = f.status === 'uploaded'
             ? '<span style="color: #10b981; margin-left: 0.5rem;">✓</span>'
             : '';
         const uploadingClass = f.status === 'uploading' ? 'uploading' : '';
+        const verification = getVerificationPresentation(f.email);
         const progressStyle = f.status === 'uploading' ? `--progress: ${f.progress}%` : '';
+        const warningIconSvg = `
+            <svg viewBox="0 0 20 20" aria-hidden="true">
+                <path d="M10 2.5 18 17.5H2L10 2.5z" fill="#ef4444"></path>
+                <path d="M10 7v5" stroke="#ffffff" stroke-width="2" stroke-linecap="round"></path>
+                <circle cx="10" cy="14.5" r="1.1" fill="#ffffff"></circle>
+            </svg>
+        `;
+        const checkIconSvg = `
+            <svg viewBox="0 0 20 20" aria-hidden="true">
+                <circle cx="10" cy="10" r="8" fill="#22c55e"></circle>
+                <path d="M6 10.2l2.4 2.4L14 7" stroke="#ffffff" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"></path>
+            </svg>
+        `;
+        const statusIcon = verification.iconType === 'verified'
+            ? `<span class="email-status-indicator verified" title="Email zweryfikowany">${checkIconSvg}</span>`
+            : verification.iconType === 'checking'
+                ? `<span class="email-status-indicator checking" title="Sprawdzanie statusu"><span class="email-status-spinner"></span></span>`
+                : `<button type="button" class="email-status-btn unverified" onclick="verifyFileEmail('${f.id}')" title="Zweryfikuj email">${warningIconSvg}</button>`;
 
         html += `
         <tr id="file-${f.id}" class="${uploadingClass}" style="${progressStyle}">
@@ -569,20 +1171,24 @@ function renderFileListWithDelays() {
                     <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" viewBox="0 0 16 16" style="flex-shrink:0;">
                         <path d="M14 14V4.5L9.5 0H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2zM9.5 3A1.5 1.5 0 0 0 11 4.5h2V14a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V2a1 1 0 0 1 1-1h5.5v2z"/>
                     </svg>
-                    <span title="${f.file.name}">${f.file.name}</span>
+                    <span title="${escapeHTML(f.file.name)}">${escapeHTML(f.file.name)}</span>
                     <small class="text-muted">(${(f.file.size / 1024).toFixed(1)} KB)</small>
                     ${tickIcon}
                 </div>
             </td>
-            <td class="col-email">
-                <input type="email" class="file-email-input" value="${f.email}" placeholder="Email..." oninput="updateFileEmail('${f.id}', this.value)">
+            <td class="col-subject">
+                <input type="text" class="file-subject-input" data-file-id="${escapeHTML(f.id)}" value="${escapeHTML(f.subject || '')}" placeholder="Temat..." oninput="updateFileSubject('${f.id}', this.value)">
             </td>
-            <td class="col-action">
-                <button type="button" class="btn-icon-remove" onclick="removeFile('${f.id}')" title="Usuń plik">
-                    <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
-                    </svg>
-                </button>
+            <td class="col-email">
+                <div class="email-action-wrap">
+                    ${statusIcon}
+                    <input type="email" class="file-email-input ${verification.inputClass}" data-file-id="${escapeHTML(f.id)}" value="${escapeHTML(f.email || '')}" placeholder="Email..." oninput="updateFileEmail('${f.id}', this.value)">
+                    <button type="button" class="btn-icon-remove" onclick="removeFile('${f.id}')" title="Usuń plik">
+                        <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
+                        </svg>
+                    </button>
+                </div>
             </td>
         </tr>`;
 
@@ -611,6 +1217,7 @@ function renderFileListWithDelays() {
     html += `</tbody></table>`;
     container.innerHTML = html;
     applySendButtonState();
+    restoreFocusedFileInput(container, focusState);
 }
 
 
@@ -990,14 +1597,31 @@ function areFileEmailsValid() {
     return selectedFiles.every(file => isValidEmail(file.email));
 }
 
+function areFileEmailsVerified() {
+    return selectedFiles.every(file => getEmailVerificationState(file.email) === 'verified');
+}
+
+function areFileSubjectsValid() {
+    return selectedFiles.every(file => normalizeSpaces(file.subject).length > 0);
+}
+
 function applySendButtonState() {
     const btn = document.getElementById('btn-send-campaign');
     if (!btn) return true;
 
+    const subject = normalizeSpaces(getSubjectInput()?.value || '');
     const scheduleValid = validateScheduleDateTime();
     const emailsValid = areFileEmailsValid();
+    const emailsVerified = areFileEmailsVerified();
+    const subjectsValid = areFileSubjectsValid();
     const uploadsReady = selectedFiles.length > 0 && selectedFiles.every(f => f.status === 'uploaded');
-    const isValid = scheduleValid && delayValidationState.isValid && emailsValid && uploadsReady;
+    const isValid = scheduleValid
+        && delayValidationState.isValid
+        && Boolean(subject)
+        && emailsValid
+        && emailsVerified
+        && subjectsValid
+        && uploadsReady;
 
     btn.disabled = !isValid;
     btn.setAttribute('aria-disabled', String(!isValid));
@@ -1027,17 +1651,27 @@ function updateSendButtonLabel() {
 /* --- Submit Logic --- */
 
 async function submitCampaign() {
-    const subject = document.querySelector('input[name="subject"]').value;
+    const subject = normalizeSpaces(getSubjectInput()?.value || '');
     const ccEmails = document.querySelector('input[name="cc_emails"]').value;
-    const body = quill.root.innerHTML;
+    const body = getEditorHtml();
 
-    if (!subject || quill.getText().trim().length === 0) {
+    if (!subject || getEditorText().length === 0) {
         showToast("Uzupełnij temat i treść.", "warning");
         return;
     }
 
     if (selectedFiles.length === 0) {
         showToast("Dodaj przynajmniej jeden plik.", "warning");
+        return;
+    }
+
+    if (!areFileEmailsVerified()) {
+        showToast("Wszystkie adresy muszą być zweryfikowane przed wysyłką.", "warning");
+        return;
+    }
+
+    if (!areFileSubjectsValid()) {
+        showToast("Każdy odbiorca musi mieć temat wiadomości.", "warning");
         return;
     }
 
@@ -1076,11 +1710,13 @@ async function submitCampaign() {
     }
 
     const fileEmails = {};
+    const fileSubjects = {};
     const fileDelays = {};
     const preuploadedFiles = [];
 
     selectedFiles.forEach((f, idx) => {
         fileEmails[f.file.name] = f.email;
+        fileSubjects[f.file.name] = normalizeSpaces(f.subject || '');
 
         // WYSIWYG Scheduling
         if (cachedDelays[idx]) {
@@ -1090,7 +1726,8 @@ async function submitCampaign() {
         const preFile = {
             upload_id: f.uploadId,
             filename: f.file.name,
-            email: f.email
+            email: f.email,
+            subject: normalizeSpaces(f.subject || '')
         };
         if (cachedDelays[idx]) {
             preFile.delay_seconds = cachedDelays[idx].delay_seconds;
@@ -1099,6 +1736,7 @@ async function submitCampaign() {
     });
 
     formData.append("file_emails", JSON.stringify(fileEmails));
+    formData.append("file_subjects", JSON.stringify(fileSubjects));
     formData.append("file_delays", JSON.stringify(fileDelays));
     formData.append("preuploaded_files", JSON.stringify(preuploadedFiles));
 
@@ -1150,6 +1788,8 @@ function setupPresets() {
 
     document.getElementById("btn-load-preset").onclick = openPresetModal;
     document.getElementById("btn-save-preset").onclick = openSaveModal;
+    const insertSignatureBtn = document.getElementById("btn-insert-signature");
+    if (insertSignatureBtn) insertSignatureBtn.onclick = insertCompanySignature;
     document.getElementById("btn-confirm-save").onclick = savePreset;
 }
 
@@ -1194,7 +1834,9 @@ window.selectPreset = (id) => {
     if (p) {
         document.querySelector('input[name="subject"]').value = p.subject;
         document.querySelector('input[name="cc_emails"]').value = p.cc_emails || '';
-        quill.root.innerHTML = p.body;
+        refreshFileSubjects(true);
+        renderFileList();
+        setEditorHtml(p.body);
         modal.classList.add("hidden");
     }
 }
@@ -1213,7 +1855,7 @@ async function savePreset() {
     if (!name) { showToast("Podaj nazwę", "warning"); return; }
 
     const subject = document.querySelector('input[name="subject"]').value;
-    const body = quill.root.innerHTML;
+    const body = getEditorHtml();
     const cc = document.querySelector('input[name="cc_emails"]').value;
 
     try {
