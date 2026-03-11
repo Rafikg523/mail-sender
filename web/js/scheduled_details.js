@@ -1,4 +1,5 @@
 import { API_URL, escapeHTML, showToast, showConfirmation } from './utils.js';
+import { setupCollapsibleSchedulePanel } from './shared.js';
 
 let currentId = null;
 let currentParams = null;
@@ -762,6 +763,7 @@ export async function init() {
     setupActions();
     loadScheduledDetails(currentId);
     setupSdFileHandling();
+    addCleanup(setupCollapsibleSchedulePanel('#view-scheduled-details'));
 
     // Check for edit query param
     if (currentParams.get('edit') === 'true') {

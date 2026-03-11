@@ -63,6 +63,69 @@ export function updateSavedTime(campaigns) {
     renderSavedTime(totalSavedSeconds);
 }
 
+export function setupCollapsibleSchedulePanel(viewSelector) {
+    const view = document.querySelector(viewSelector);
+    if (!view) return () => { };
+
+    const layout = view.querySelector('.campaign-layout');
+    const panel = view.querySelector('.campaign-schedule-panel');
+    const toggleBtn = view.querySelector('.schedule-panel-collapse-btn');
+    if (!layout || !panel || !toggleBtn) return () => { };
+
+    const mobileMq = window.matchMedia('(max-width: 900px)');
+    const expandLabel = 'Rozwiń prawy panel';
+    const collapseLabel = 'Zwiń prawy panel';
+
+    const setCollapsed = (collapsed) => {
+        const shouldCollapse = Boolean(collapsed) && !mobileMq.matches;
+        layout.classList.toggle('panel-collapsed', shouldCollapse);
+        toggleBtn.setAttribute('aria-expanded', shouldCollapse ? 'false' : 'true');
+        toggleBtn.setAttribute('aria-label', shouldCollapse ? expandLabel : collapseLabel);
+        toggleBtn.title = shouldCollapse ? expandLabel : collapseLabel;
+
+        const icon = toggleBtn.querySelector('.schedule-panel-collapse-icon');
+        if (icon) {
+            icon.textContent = shouldCollapse ? '❮' : '❯';
+        }
+    };
+
+    const handleToggle = () => {
+        setCollapsed(!layout.classList.contains('panel-collapsed'));
+    };
+
+    const handleMediaChange = () => {
+        if (mobileMq.matches) {
+            setCollapsed(false);
+        }
+    };
+
+    toggleBtn.addEventListener('click', handleToggle);
+    if (typeof mobileMq.addEventListener === 'function') {
+        mobileMq.addEventListener('change', handleMediaChange);
+    } else if (typeof mobileMq.addListener === 'function') {
+        mobileMq.addListener(handleMediaChange);
+    }
+
+    setCollapsed(false);
+
+    return () => {
+        toggleBtn.removeEventListener('click', handleToggle);
+        if (typeof mobileMq.removeEventListener === 'function') {
+            mobileMq.removeEventListener('change', handleMediaChange);
+        } else if (typeof mobileMq.removeListener === 'function') {
+            mobileMq.removeListener(handleMediaChange);
+        }
+        layout.classList.remove('panel-collapsed');
+        toggleBtn.setAttribute('aria-expanded', 'true');
+        toggleBtn.setAttribute('aria-label', collapseLabel);
+        toggleBtn.title = collapseLabel;
+        const icon = toggleBtn.querySelector('.schedule-panel-collapse-icon');
+        if (icon) {
+            icon.textContent = '❯';
+        }
+    };
+}
+
 function renderSavedTime(seconds) {
     const el = document.getElementById('saved-time-value');
     if (!el) return;

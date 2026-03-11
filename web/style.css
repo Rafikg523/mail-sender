@@ -418,6 +418,13 @@ select {
     font-size: 0.875rem;
 }
 
+input[type="email"],
+.file-email-input {
+    direction: ltr;
+    text-align: left;
+    unicode-bidi: plaintext;
+}
+
 /* Tables */
 .table-container {
     overflow-x: auto;
@@ -1397,6 +1404,7 @@ input.timepicker-value:focus {
     display: flex;
     gap: 1.5rem;
     align-items: flex-start;
+    transition: padding-right 0.25s ease;
 }
 
 .campaign-form-column {
@@ -1416,6 +1424,42 @@ input.timepicker-value:focus {
     flex-direction: column;
     overflow: hidden;
     z-index: 100;
+    transition: transform 0.25s ease, opacity 0.2s ease;
+}
+
+.schedule-panel-collapse-btn {
+    position: fixed;
+    top: 1.75rem;
+    right: calc(var(--campaign-panel-width) + 1rem);
+    width: 2rem;
+    height: 2rem;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--surface);
+    color: var(--text-muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    box-shadow: var(--shadow-sm);
+    z-index: 130;
+    transition: right 0.25s ease, transform 0.2s ease, color 0.2s ease, border-color 0.2s ease;
+}
+
+.schedule-panel-collapse-btn:hover {
+    transform: translateY(-1px);
+    color: var(--primary);
+    border-color: var(--primary);
+}
+
+.schedule-panel-collapse-btn:focus-visible {
+    outline: 2px solid var(--primary);
+    outline-offset: 2px;
+}
+
+.schedule-panel-collapse-icon {
+    font-size: 0.95rem;
+    line-height: 1;
 }
 
 .schedule-panel-card {
@@ -1452,6 +1496,20 @@ input.timepicker-value:focus {
 /* Adjust main content to account for fixed panel */
 .campaign-layout {
     padding-right: calc(var(--campaign-panel-width) + 2.25rem);
+}
+
+.campaign-layout.panel-collapsed {
+    padding-right: 0;
+}
+
+.campaign-layout.panel-collapsed .campaign-schedule-panel {
+    transform: translateX(calc(100% + 2rem));
+    opacity: 0;
+    pointer-events: none;
+}
+
+.campaign-layout.panel-collapsed .schedule-panel-collapse-btn {
+    right: 2rem;
 }
 
 .schedule-panel-section {
@@ -1813,6 +1871,10 @@ input.timepicker-value.compact {
     .campaign-layout {
         flex-direction: column;
         padding-right: 0;
+    }
+
+    .schedule-panel-collapse-btn {
+        display: none;
     }
 
     .campaign-schedule-panel {
@@ -2326,4 +2388,20 @@ input[type="number"][readonly] {
 /* Paused Row */
 .paused-row {
     opacity: 0.7;
+}
+
+/* Recipient list responsiveness (new campaign + scheduled details) */
+@media (max-width: 1920px) {
+    #file-list-container,
+    #sd-file-list-container {
+        overflow-x: auto;
+        overflow-y: visible;
+        -webkit-overflow-scrolling: touch;
+    }
+
+    #file-list-container .file-list-table,
+    #sd-file-list-container .file-list-table {
+        width: max-content;
+        min-width: 100%;
+    }
 }

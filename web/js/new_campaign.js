@@ -1,5 +1,5 @@
 import { API_URL, escapeHTML, showToast, showConfirmation } from './utils.js';
-import { updateScheduledBadge, fetchConfig } from './shared.js';
+import { updateScheduledBadge, fetchConfig, setupCollapsibleSchedulePanel } from './shared.js';
 
 let richEditor;
 let selectedFiles = [];
@@ -22,6 +22,7 @@ let cleanupTasks = [];
 let emailVerificationStatuses = new Map();
 let emailVerificationFetchTimeout = null;
 let emailVerificationRequestSeq = 0;
+const EMAIL_VERIFICATION_TYPING_DEBOUNCE_MS = 700;
 
 // Inline Schedule State
 let scheduledDate = new Date();
@@ -94,6 +95,7 @@ export async function init() {
     }
     setupForms();
     setupInlineSchedule();
+    addCleanup(setupCollapsibleSchedulePanel('#view-new-campaign'));
     setupPresets();
     fetchConfig();
     updateScheduledBadge(); // still useful to show badge on nav
@@ -165,8 +167,28 @@ async function initEditor() {
         toolbar: 'undo redo | blocks fontfamily fontsize | bold italic underline strikethrough forecolor backcolor | alignleft aligncenter alignright alignjustify | bullist numlist outdent indent | link image table | removeformat code fullscreen',
         extended_valid_elements: '*[*]',
         valid_children: '+body[style]',
-        content_style: 'body { font-family: Arial, sans-serif; font-size: 14px; line-height: 1.5; }',
+        directionality: 'ltr',
+        forced_root_block_attrs: { dir: 'ltr' },
+        content_style: [
+            'html, body { direction: ltr; }',
+            'body { font-family: Arial, sans-serif; font-size: 14px; line-height: 1.5; text-align: left; }',
+            'p, div, li, td, th { direction: ltr; text-align: left; unicode-bidi: plaintext; }'
+        ].join(' '),
         setup: (editor) => {
+            const enforceLtrDirection = () => {
+                const doc = editor.getDoc?.();
+                const body = editor.getBody?.();
+                if (doc?.documentElement) {
+                    doc.documentElement.setAttribute('dir', 'ltr');
+                }
+                if (body) {
+                    body.setAttribute('dir', 'ltr');
+                    body.style.direction = 'ltr';
+                    if (!body.style.textAlign) body.style.textAlign = 'left';
+                }
+            };
+
+            editor.on('init setcontent', enforceLtrDirection);
             editor.on('change keyup setcontent', () => {
                 applySendButtonState();
             });
@@ -484,9 +506,10 @@ function getVerificationPresentation(email) {
     };
 }
 
-function requestEmailVerificationStatusUpdate() {
+function requestEmailVerificationStatusUpdate(delayMs = 150) {
     if (emailVerificationFetchTimeout) clearTimeout(emailVerificationFetchTimeout);
-    emailVerificationFetchTimeout = setTimeout(fetchEmailVerificationStatuses, 150);
+    const delay = Number.isFinite(delayMs) ? Math.max(0, delayMs) : 150;
+    emailVerificationFetchTimeout = setTimeout(fetchEmailVerificationStatuses, delay);
 }
 
 async function fetchEmailVerificationStatuses() {
@@ -694,7 +717,25 @@ function setupForms() {
                 f.subject = buildRecipientSubject(template, f);
             }
         }
-        renderFileList();
+
+        const subjectInput = Array.from(document.querySelectorAll('input.file-subject-input'))
+            .find(input => input.dataset.fileId === id);
+        if (subjectInput && f && subjectInput.value !== (f.subject || '')) {
+            subjectInput.value = f.subject || '';
+        }
+
+        const emailInput = Array.from(document.querySelectorAll('input.file-email-input'))
+            .find(input => input.dataset.fileId === id);
+        if (emailInput && f) {
+            const verification = getVerificationPresentation(f.email);
+            emailInput.classList.remove('email-verified', 'email-unverified', 'email-checking');
+            if (verification.inputClass) {
+                emailInput.classList.add(verification.inputClass);
+            }
+        }
+
+        applySendButtonState();
+        requestEmailVerificationStatusUpdate(EMAIL_VERIFICATION_TYPING_DEBOUNCE_MS);
     };
 
     window.updateFileSubject = (id, newSubject) => {
@@ -1108,7 +1149,13 @@ function restoreFocusedFileInput(container, focusState) {
         try {
             target.setSelectionRange(nextStart, nextEnd);
         } catch (_err) {
-            // Some input types/browsers may reject setSelectionRange.
+            // Fallback: keep caret at end so typing order stays natural.
+            try {
+                target.selectionStart = max;
+                target.selectionEnd = max;
+            } catch (_err2) {
+                // Ignore browser-specific selection API limitations.
+            }
         }
     }
 }
@@ -1182,7 +1229,7 @@ function renderFileListWithDelays() {
             <td class="col-email">
                 <div class="email-action-wrap">
                     ${statusIcon}
-                    <input type="email" class="file-email-input ${verification.inputClass}" data-file-id="${escapeHTML(f.id)}" value="${escapeHTML(f.email || '')}" placeholder="Email..." oninput="updateFileEmail('${f.id}', this.value)">
+                    <input type="text" inputmode="email" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" class="file-email-input ${verification.inputClass}" data-file-id="${escapeHTML(f.id)}" value="${escapeHTML(f.email || '')}" placeholder="Email..." oninput="updateFileEmail('${f.id}', this.value)">
                     <button type="button" class="btn-icon-remove" onclick="removeFile('${f.id}')" title="Usuń plik">
                         <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
