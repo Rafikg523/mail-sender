@@ -24,7 +24,17 @@
         <!-- Main Content -->
         <main class="main-content">
             <div id="view-new-campaign">
-                <h1>Nowa wiadomość</h1>
+                <div class="new-campaign-header">
+                    <h1>Nowa wiadomość</h1>
+                    <button type="button" id="btn-clear-campaign-draft" class="btn-header-icon"
+                        title="Wyczyść szkic kampanii" aria-label="Wyczyść szkic kampanii">
+                        <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" fill="none"
+                            viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                d="M6 7h12m-9 0V5a1 1 0 011-1h4a1 1 0 011 1v2m-7 0h8m-8 0-.9 11.2A2 2 0 007.1 20h9.8a2 2 0 001.99-1.8L18 7" />
+                        </svg>
+                    </button>
+                </div>
 
                 <div class="campaign-layout">
                     <!-- Left Column: Form -->
@@ -45,9 +55,21 @@
                                 </div>
 
                                 <div class="form-group">
-                                    <label>DW</label>
-                                    <input type="text" name="cc_emails" list="cc-history"
-                                        placeholder="Opcjonalnie: adresy oddzielone przecinkiem">
+                                    <label for="cc-emails-input">DW</label>
+                                    <div class="cc-email-field" id="cc-email-field">
+                                        <div class="cc-email-chip-list" id="cc-email-chip-list" aria-live="polite"></div>
+                                        <input type="text" id="cc-emails-input" list="cc-history" inputmode="email"
+                                            autocapitalize="off" autocomplete="off" autocorrect="off"
+                                            spellcheck="false"
+                                            placeholder="Opcjonalnie: wpisz adres i naciśnij Enter">
+                                    </div>
+                                    <input type="hidden" name="cc_emails" id="cc-emails-hidden">
+                                    <div class="cc-email-meta">
+                                        <span class="form-hint" id="cc-emails-help">Adresy dodasz przez Enter,
+                                            przecinek lub średnik.</span>
+                                        <span class="form-error hidden" id="cc-emails-error"
+                                            role="alert"></span>
+                                    </div>
                                     <datalist id="cc-history">
                                         <!-- Populated by JS -->
                                     </datalist>

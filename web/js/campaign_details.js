@@ -220,40 +220,101 @@ async function syncCountdown() {
     }
 }
 
-function renderCampaignMeta() {
-    if (!campaign) return;
+function formatDateTime(value) {
+    if (!value) return '-';
+    const parsed = new Date(value);
+    return Number.isNaN(parsed.getTime()) ? '-' : parsed.toLocaleString();
+}
 
-    document.getElementById("campaign-detail-id").innerText = `#${campaign.id}`;
-    document.getElementById("campaign-detail-subject").innerText = campaign.subject;
+function getCampaignDetailsElements() {
+    const elements = {
+        detailId: document.getElementById("campaign-detail-id"),
+        subject: document.getElementById("campaign-detail-subject"),
+        createdAt: document.getElementById("campaign-detail-created-at"),
+        ccContainer: document.getElementById("campaign-detail-cc-container"),
+        cc: document.getElementById("campaign-detail-cc"),
+        body: document.getElementById("campaign-detail-body"),
+        statusBadge: document.getElementById("campaign-detail-status-badge"),
+        statusSpinner: document.getElementById("campaign-detail-status-spinner"),
+        statSent: document.getElementById("campaign-stat-sent"),
+        statFailed: document.getElementById("campaign-stat-failed"),
+        statTotal: document.getElementById("campaign-stat-total"),
+        jobsContainer: document.getElementById("campaign-file-list-container")
+    };
 
-    const ccContainer = document.getElementById("campaign-detail-cc-container");
-    const ccSpan = document.getElementById("campaign-detail-cc");
-    if (campaign.cc_emails) {
-        ccSpan.innerText = campaign.cc_emails;
-        ccContainer.style.display = "block";
-    } else {
-        ccContainer.style.display = "none";
+    const missingRequired = Object.entries(elements)
+        .filter(([, value]) => !value)
+        .map(([key]) => key);
+
+    if (missingRequired.length > 0) {
+        console.warn("Campaign details DOM is incomplete", { missingRequired });
+        return null;
     }
 
-    document.getElementById("campaign-detail-body").innerHTML = campaign.body;
+    return elements;
+}
+
+function getCampaignStatusMeta(status) {
+    const rawLabel = String(status || '').trim();
+    const normalized = rawLabel.toLowerCase();
+
+    switch (normalized) {
+        case 'scheduled':
+            return { label: 'Zaplanowana', badgeClass: 'badge-warning', showSpinner: false };
+        case 'queued':
+            return { label: 'W kolejce', badgeClass: 'badge-warning', showSpinner: false };
+        case 'running':
+        case 'processing':
+        case 'sending':
+            return { label: 'Wysyłanie', badgeClass: 'badge-success', showSpinner: true };
+        case 'paused':
+            return { label: 'Wstrzymana', badgeClass: 'badge-secondary', showSpinner: false };
+        case 'done':
+            return { label: 'Zakończona', badgeClass: 'badge-success', showSpinner: false };
+        case 'cancelled':
+            return { label: 'Anulowana', badgeClass: 'badge-secondary', showSpinner: false };
+        case 'failed':
+            return { label: 'Błąd', badgeClass: 'badge-failed', showSpinner: false };
+        default:
+            return {
+                label: rawLabel || '-',
+                badgeClass: rawLabel ? 'badge-pending' : 'badge-secondary',
+                showSpinner: false
+            };
+    }
+}
+
+function renderCampaignMeta() {
+    if (!campaign) return;
+    const elements = getCampaignDetailsElements();
+    if (!elements) return;
+
+    elements.detailId.innerText = `#${campaign.id}`;
+    elements.subject.innerText = campaign.subject || 'Bez tematu';
+    elements.createdAt.innerText = formatDateTime(campaign.created_at);
+
+    if (campaign.cc_emails) {
+        elements.cc.innerText = campaign.cc_emails;
+        elements.ccContainer.style.display = "flex";
+    } else {
+        elements.ccContainer.style.display = "none";
+    }
+
+    elements.body.innerHTML = campaign.body || '';
 
     const sent = jobs.filter(j => j.status === 'sent').length;
     const failed = jobs.filter(j => j.status === 'failed').length;
     const total = jobs.length;
     const statusLabel = campaignState?.status || campaign.status;
-    const normalizedStatusLabel = (statusLabel || '').toLowerCase();
-    const statusSpinner = normalizedStatusLabel === 'sending'
-        ? '<span class="inline-spinner warning" title="Wysyłanie" aria-label="Wysyłanie"></span>'
-        : '';
+    const statusMeta = getCampaignStatusMeta(statusLabel);
 
-    document.getElementById("campaign-detail-stats").innerHTML = `
-        Utworzono: <strong>${new Date(campaign.created_at).toLocaleString()}</strong> |
-        Wysłano: <span class="text-success">${sent}</span> |
-        Błędy: <span class="text-danger">${failed}</span> |
-        Razem: ${total} |
-        Status: <strong>${escapeHTML(statusLabel)}</strong>${statusSpinner}
-    `;
+    elements.statusBadge.className = `badge ${statusMeta.badgeClass}`;
+    elements.statusBadge.innerText = statusMeta.label;
+    elements.statusSpinner.classList.toggle('hidden', !statusMeta.showSpinner);
 
+    elements.statSent.innerText = String(sent);
+    elements.statFailed.innerText = String(failed);
+    elements.statTotal.innerText = String(total);
 }
 
 function getBadgeClass(status) {
@@ -291,7 +352,9 @@ function computeActiveDelayIndex() {
 }
 
 function renderJobsTable() {
-    const container = document.getElementById("campaign-file-list-container");
+    const elements = getCampaignDetailsElements();
+    if (!elements) return;
+    const container = elements.jobsContainer;
     if (!jobs || jobs.length === 0) {
         container.innerHTML = "<p>Brak zadań.</p>";
         return;
@@ -316,6 +379,7 @@ function renderJobsTable() {
 
     jobs.forEach((job, idx) => {
         const filename = job.file_path ? job.file_path.split('/').pop() : '-';
+        const downloadUrl = (job.id && job.file_path) ? `${API_URL}/download/${job.id}` : '';
         const normalizedJobStatus = (job.status || '').toLowerCase();
         let statusBadge = `<span class="badge ${getBadgeClass(job.status)}">${escapeHTML(job.status)}</span>`;
         if (normalizedJobStatus === 'sending') {
@@ -332,10 +396,23 @@ function renderJobsTable() {
         <tr class="${isRowActive}" id="job-row-${job.id}">
             <td class="col-name">
                 <div class="file-name-wrapper">
-                     <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" viewBox="0 0 16 16" style="flex-shrink:0;">
+                    <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="currentColor" viewBox="0 0 16 16" style="flex-shrink:0;">
                         <path d="M14 14V4.5L9.5 0H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2zM9.5 3A1.5 1.5 0 0 0 11 4.5h2V14a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V2a1 1 0 0 1 1-1h5.5v2z"/>
                     </svg>
                     <span title="${escapeHTML(filename)}">${escapeHTML(filename)}</span>
+                    ${downloadUrl ? `
+                    <a
+                        href="${downloadUrl}"
+                        class="file-download-link"
+                        title="Pobierz plik"
+                        aria-label="Pobierz plik ${escapeHTML(filename)}"
+                        download
+                    >
+                        <svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" fill="currentColor" viewBox="0 0 16 16" aria-hidden="true">
+                            <path d="M.5 9.9a.5.5 0 0 1 .5.5v2.1a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-2.1a.5.5 0 0 1 1 0v2.1A2 2 0 0 1 14 14.5H2a2 2 0 0 1-2-2v-2.1a.5.5 0 0 1 .5-.5"/>
+                            <path d="M7.646 10.854a.5.5 0 0 0 .708 0l3-3a.5.5 0 0 0-.708-.708L8.5 9.293V1.5a.5.5 0 0 0-1 0v7.793L5.354 7.146a.5.5 0 1 0-.708.708z"/>
+                        </svg>
+                    </a>` : ''}
                     <span class="ms-2">${statusBadge}</span>
                 </div>
             </td>

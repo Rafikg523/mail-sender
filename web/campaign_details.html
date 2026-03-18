@@ -23,33 +23,77 @@
 
         <main class="main-content">
             <div id="view-campaign-details">
-                <div class="flex" style="justify-content: space-between; align-items: center; margin-bottom: 1rem;">
-                    <div class="flex" style="gap:1rem; align-items:center;">
+                <div class="campaign-details-header">
+                    <div class="campaign-details-header-main">
                         <button class="btn btn-outline" onclick="window.appNavigate('index.html')"
                             style="height: 40px;">← Wróć</button>
-                        <h1 style="margin: 0; line-height: 40px;">Status Zadania <span id="campaign-detail-id"
-                                style="color: var(--primary);">#</span></h1>
+                        <div class="campaign-details-title-group">
+                            <p class="campaign-details-kicker">Podgląd kampanii</p>
+                            <h1 class="campaign-details-title">Status zadania <span id="campaign-detail-id">#</span>
+                            </h1>
+                        </div>
                     </div>
                     <button id="btn-refresh-campaign" class="btn btn-outline">Odśwież</button>
                 </div>
 
-                <div class="card mb-4">
-                    <h2 id="campaign-detail-subject" style="font-size: 1.25rem; margin-bottom: 0.5rem;">Draft</h2>
-                    <div id="campaign-detail-cc-container"
-                        style="margin-bottom: 0.5rem; display: none; color: var(--text-muted);">
-                        <strong>DW:</strong> <span id="campaign-detail-cc"></span>
+                <div class="campaign-details-main-grid">
+                    <div class="card campaign-detail-message-card">
+                        <div class="campaign-detail-section-header">
+                            <p class="campaign-details-section-label">Treść wiadomości</p>
+                            <h3 class="campaign-detail-section-title">Podgląd</h3>
+                        </div>
+                        <div id="campaign-detail-body" class="ql-editor campaign-detail-body"></div>
                     </div>
-                    <p id="campaign-detail-stats" class="text-muted">Szczegóły...</p>
-                    <div class="flex"
-                        style="justify-content: flex-end; gap: 0.5rem; margin-top: 0.75rem; flex-wrap: wrap;">
-                        <button id="btn-pause-campaign" class="btn btn-outline hidden">Pauza</button>
-                        <button id="btn-resume-campaign" class="btn btn-outline hidden">Wznów</button>
-                        <button id="btn-edit-scheduled" class="btn btn-outline hidden">Edytuj</button>
-                        <button id="btn-cancel-campaign" class="btn btn-outline warning">Anuluj</button>
-                    </div>
-                    <hr style="margin: 1rem 0; border: 0; border-top: 1px solid #dfe6e9;">
-                    <div id="campaign-detail-body" class="ql-editor"
-                        style="padding: 0; color: var(--text-color);"></div>
+
+                    <aside class="card campaign-details-overview">
+                        <div class="campaign-details-overview-top">
+                            <div class="campaign-details-copy">
+                                <p class="campaign-details-section-label">Detale kampanii</p>
+                                <h2 id="campaign-detail-subject" class="campaign-detail-subject">Draft</h2>
+                                <div class="campaign-detail-meta-row">
+                                    <div class="campaign-detail-meta-chip">
+                                        <span class="campaign-detail-meta-label">Utworzono</span>
+                                        <strong id="campaign-detail-created-at">-</strong>
+                                    </div>
+                                    <div id="campaign-detail-cc-container" class="campaign-detail-meta-chip"
+                                        style="display: none;">
+                                        <span class="campaign-detail-meta-label">DW</span>
+                                        <span id="campaign-detail-cc"></span>
+                                    </div>
+                                </div>
+                            </div>
+                            <div class="campaign-detail-actions">
+                                <button id="btn-pause-campaign" class="btn btn-outline hidden">Pauza</button>
+                                <button id="btn-resume-campaign" class="btn btn-outline hidden">Wznów</button>
+                                <button id="btn-edit-scheduled" class="btn btn-outline hidden">Edytuj</button>
+                                <button id="btn-cancel-campaign" class="btn btn-outline warning">Anuluj</button>
+                            </div>
+                        </div>
+
+                        <div class="campaign-detail-stats-grid">
+                            <div class="campaign-detail-stat-card campaign-detail-status-card">
+                                <span class="campaign-detail-stat-label">Status kampanii</span>
+                                <div class="campaign-detail-status-line">
+                                    <span id="campaign-detail-status-badge" class="badge badge-pending">-</span>
+                                    <span id="campaign-detail-status-spinner" class="inline-spinner warning hidden"
+                                        title="Wysyłanie" aria-label="Wysyłanie"></span>
+                                </div>
+                                <span id="campaign-wait-timer" class="campaign-detail-status-note">Przerwa: -</span>
+                            </div>
+                            <div class="campaign-detail-stat-card">
+                                <span class="campaign-detail-stat-label">Wysłano</span>
+                                <strong id="campaign-stat-sent" class="campaign-detail-stat-value">0</strong>
+                            </div>
+                            <div class="campaign-detail-stat-card">
+                                <span class="campaign-detail-stat-label">Błędy</span>
+                                <strong id="campaign-stat-failed" class="campaign-detail-stat-value">0</strong>
+                            </div>
+                            <div class="campaign-detail-stat-card">
+                                <span class="campaign-detail-stat-label">Razem</span>
+                                <strong id="campaign-stat-total" class="campaign-detail-stat-value">0</strong>
+                            </div>
+                        </div>
+                    </aside>
                 </div>
 
                 <div class="card">

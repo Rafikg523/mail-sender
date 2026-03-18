@@ -22,7 +22,26 @@ let cleanupTasks = [];
 let emailVerificationStatuses = new Map();
 let emailVerificationFetchTimeout = null;
 let emailVerificationRequestSeq = 0;
+let ccEmailChips = [];
 const EMAIL_VERIFICATION_TYPING_DEBOUNCE_MS = 700;
+const NEW_CAMPAIGN_DRAFT_KEY = 'newCampaignDraft:v1';
+const DRAFT_PERSIST_DEBOUNCE_MS = 250;
+const WARNING_ICON_SVG = `
+    <svg viewBox="0 0 20 20" aria-hidden="true">
+        <path d="M10 2.5 18 17.5H2L10 2.5z" fill="#ef4444"></path>
+        <path d="M10 7v5" stroke="#ffffff" stroke-width="2" stroke-linecap="round"></path>
+        <circle cx="10" cy="14.5" r="1.1" fill="#ffffff"></circle>
+    </svg>
+`;
+const CHECK_ICON_SVG = `
+    <svg viewBox="0 0 20 20" aria-hidden="true">
+        <circle cx="10" cy="10" r="8" fill="#22c55e"></circle>
+        <path d="M6 10.2l2.4 2.4L14 7" stroke="#ffffff" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"></path>
+    </svg>
+`;
+let draftPersistTimeout = null;
+let draftPersistenceReady = false;
+let isApplyingDraftState = false;
 
 // Inline Schedule State
 let scheduledDate = new Date();
@@ -84,6 +103,13 @@ export async function init() {
     emailVerificationStatuses = new Map();
     emailVerificationFetchTimeout = null;
     emailVerificationRequestSeq = 0;
+    ccEmailChips = [];
+    draftPersistenceReady = false;
+    isApplyingDraftState = false;
+    if (draftPersistTimeout) {
+        clearTimeout(draftPersistTimeout);
+        draftPersistTimeout = null;
+    }
     resetScheduleDate();
 
     try {
@@ -97,6 +123,8 @@ export async function init() {
     setupInlineSchedule();
     addCleanup(setupCollapsibleSchedulePanel('#view-new-campaign'));
     setupPresets();
+    restoreCampaignDraft();
+    draftPersistenceReady = true;
     fetchConfig();
     updateScheduledBadge(); // still useful to show badge on nav
 }
@@ -115,6 +143,13 @@ export function destroy() {
         clearTimeout(emailVerificationFetchTimeout);
         emailVerificationFetchTimeout = null;
     }
+    if (draftPersistTimeout) {
+        clearTimeout(draftPersistTimeout);
+        draftPersistTimeout = null;
+    }
+    ccEmailChips = [];
+    draftPersistenceReady = false;
+    isApplyingDraftState = false;
     runCleanup();
 }
 
@@ -191,6 +226,7 @@ async function initEditor() {
             editor.on('init setcontent', enforceLtrDirection);
             editor.on('change keyup setcontent', () => {
                 applySendButtonState();
+                scheduleDraftPersist();
             });
         }
     });
@@ -214,11 +250,14 @@ function getEditorHtml() {
     return html === '<p>&nbsp;</p>' ? '' : html;
 }
 
-function setEditorHtml(value) {
+function setEditorHtml(value, options = {}) {
     if (!richEditor) return;
+    const shouldFocus = options.focus !== false;
     richEditor.setContent(value || '');
-    richEditor.focus();
-    if (richEditor.selection?.select && richEditor.selection?.collapse && richEditor.getBody) {
+    if (shouldFocus) {
+        richEditor.focus();
+    }
+    if (shouldFocus && richEditor.selection?.select && richEditor.selection?.collapse && richEditor.getBody) {
         richEditor.selection.select(richEditor.getBody(), true);
         richEditor.selection.collapse(false);
     }
@@ -271,10 +310,680 @@ async function saveCCHistory(emails) {
     // But here we just re-fetch or rely on backend to update history from sent emails
 }
 
+function withDraftPersistencePaused(callback) {
+    const previousState = isApplyingDraftState;
+    isApplyingDraftState = true;
+    try {
+        return callback();
+    } finally {
+        isApplyingDraftState = previousState;
+    }
+}
+
+function removeCampaignDraft() {
+    try {
+        localStorage.removeItem(NEW_CAMPAIGN_DRAFT_KEY);
+    } catch (err) {
+        console.error('Failed to remove campaign draft', err);
+    }
+}
+
+function readCampaignDraft() {
+    try {
+        const raw = localStorage.getItem(NEW_CAMPAIGN_DRAFT_KEY);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object') {
+            throw new Error('Invalid draft payload');
+        }
+        return parsed;
+    } catch (err) {
+        console.error('Failed to read campaign draft', err);
+        removeCampaignDraft();
+        return null;
+    }
+}
+
+function getActiveSendMode() {
+    return document.querySelector('.schedule-mode-tile.active')?.dataset.mode || 'at_once';
+}
+
+function getIntervalInputState(id) {
+    const input = document.getElementById(id);
+    const config = INTERVAL_INPUT_CONFIG[id];
+    return {
+        value: String(input?.value ?? config?.fallback ?? ''),
+        unit: input ? getCurrentUnit(input) : (config?.defaultUnit || 'minute')
+    };
+}
+
+function buildDraftFileSnapshot(fileItem) {
+    const fileMeta = fileItem?.file || {};
+    const name = String(fileMeta.name || '').trim();
+    if (!name || !fileItem?.uploadId) return null;
+
+    return {
+        id: String(fileItem.id || `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`),
+        file: {
+            name,
+            size: Number(fileMeta.size) || 0,
+            type: String(fileMeta.type || '')
+        },
+        email: String(fileItem.email || ''),
+        subject: String(fileItem.subject || ''),
+        subjectEdited: Boolean(fileItem.subjectEdited),
+        status: 'uploaded',
+        uploadId: String(fileItem.uploadId),
+        sha256: fileItem.sha256 ? String(fileItem.sha256) : null,
+        errorMessage: String(fileItem.errorMessage || '')
+    };
+}
+
+function buildCampaignDraftPayload() {
+    return {
+        version: 1,
+        subject: String(getSubjectInput()?.value || ''),
+        body: getEditorHtml(),
+        ccEmails: [...ccEmailChips],
+        pendingCCInput: String(getCCEmailInput()?.value || ''),
+        schedule: {
+            scheduledFor: scheduledDate.toISOString(),
+            useNowPreset: isNowPresetActive()
+        },
+        sendMode: getActiveSendMode(),
+        intervalInputs: Object.keys(INTERVAL_INPUT_CONFIG).reduce((acc, id) => {
+            acc[id] = getIntervalInputState(id);
+            return acc;
+        }, {}),
+        files: selectedFiles
+            .map(buildDraftFileSnapshot)
+            .filter(Boolean),
+        pendingUploadCount: selectedFiles.filter(file => !file?.uploadId).length,
+        savedAt: new Date().toISOString()
+    };
+}
+
+function hasMeaningfulDraftContent(draft) {
+    if (!draft || typeof draft !== 'object') return false;
+    const hasFiles = Array.isArray(draft.files) && draft.files.length > 0;
+    const hasCC = Array.isArray(draft.ccEmails) && draft.ccEmails.length > 0;
+    return Boolean(normalizeSpaces(draft.subject || ''))
+        || Boolean(String(draft.body || '').trim())
+        || hasCC
+        || Boolean(String(draft.pendingCCInput || '').trim())
+        || hasFiles
+        || Number(draft.pendingUploadCount || 0) > 0
+        || String(draft.sendMode || 'at_once') !== 'at_once'
+        || draft.schedule?.useNowPreset === false;
+}
+
+function persistCampaignDraft({ immediate = false } = {}) {
+    if (!draftPersistenceReady || isApplyingDraftState || !isActive) return;
+
+    const writeDraft = () => {
+        if (!draftPersistenceReady || isApplyingDraftState || !isActive) return;
+
+        const draft = buildCampaignDraftPayload();
+        try {
+            if (!hasMeaningfulDraftContent(draft)) {
+                localStorage.removeItem(NEW_CAMPAIGN_DRAFT_KEY);
+                return;
+            }
+            localStorage.setItem(NEW_CAMPAIGN_DRAFT_KEY, JSON.stringify(draft));
+        } catch (err) {
+            console.error('Failed to persist campaign draft', err);
+        }
+    };
+
+    if (immediate) {
+        if (draftPersistTimeout) {
+            clearTimeout(draftPersistTimeout);
+            draftPersistTimeout = null;
+        }
+        writeDraft();
+        return;
+    }
+
+    if (draftPersistTimeout) {
+        clearTimeout(draftPersistTimeout);
+    }
+    draftPersistTimeout = setTimeout(() => {
+        draftPersistTimeout = null;
+        writeDraft();
+    }, DRAFT_PERSIST_DEBOUNCE_MS);
+}
+
+function scheduleDraftPersist() {
+    persistCampaignDraft();
+}
+
+function restoreDraftFileItem(snapshot) {
+    const name = String(snapshot?.file?.name || snapshot?.filename || '').trim();
+    if (!name) return null;
+
+    return {
+        id: String(snapshot.id || `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`),
+        file: {
+            name,
+            size: Number(snapshot?.file?.size) || 0,
+            type: String(snapshot?.file?.type || '')
+        },
+        email: String(snapshot?.email || ''),
+        subject: String(snapshot?.subject || ''),
+        subjectEdited: Boolean(snapshot?.subjectEdited),
+        status: snapshot?.uploadId ? 'uploaded' : 'error',
+        progress: snapshot?.uploadId ? 100 : 0,
+        uploadId: snapshot?.uploadId ? String(snapshot.uploadId) : null,
+        sha256: snapshot?.sha256 ? String(snapshot.sha256) : null,
+        errorMessage: String(snapshot?.errorMessage || '')
+    };
+}
+
+function setIntervalInputState(id, state = {}) {
+    const input = document.getElementById(id);
+    const select = document.querySelector(`.unit-select[data-input="${id}"]`);
+    const config = INTERVAL_INPUT_CONFIG[id];
+    if (!input || !config) return;
+
+    const unit = UNIT_SECONDS[state?.unit]
+        ? state.unit
+        : (select?.dataset.defaultUnit || config.defaultUnit || 'minute');
+
+    input.dataset.unit = unit;
+    updateInputConstraints(input);
+    if (select) {
+        setUnitSelectLabel(select, unit);
+        setActiveUnitOption(select, unit);
+    }
+
+    const rawValue = state?.value;
+    if (rawValue !== undefined && rawValue !== null && String(rawValue).trim() !== '') {
+        input.value = String(rawValue);
+    } else if (input.defaultValue) {
+        input.value = input.defaultValue;
+    } else {
+        input.value = String(config.fallback ?? '');
+    }
+
+    syncIntervalInputValue(input);
+}
+
+function resetIntervalInputsToDefault() {
+    Object.keys(INTERVAL_INPUT_CONFIG).forEach(id => {
+        const input = document.getElementById(id);
+        const select = document.querySelector(`.unit-select[data-input="${id}"]`);
+        setIntervalInputState(id, {
+            value: input?.defaultValue ?? INTERVAL_INPUT_CONFIG[id]?.fallback ?? '',
+            unit: select?.dataset.defaultUnit || INTERVAL_INPUT_CONFIG[id]?.defaultUnit || 'minute'
+        });
+    });
+}
+
+function setSendMode(mode, options = {}) {
+    const nextMode = ['at_once', 'interval', 'duration'].includes(mode) ? mode : 'at_once';
+    const shouldRender = options.render !== false;
+
+    document.querySelectorAll('.schedule-mode-tile').forEach(tile => {
+        tile.classList.toggle('active', tile.dataset.mode === nextMode);
+    });
+    document.getElementById('interval-fields')?.classList.toggle('hidden', nextMode !== 'interval');
+    document.getElementById('duration-fields')?.classList.toggle('hidden', nextMode !== 'duration');
+
+    if (shouldRender) {
+        renderFileList();
+    } else {
+        applySendButtonState();
+    }
+
+    return nextMode;
+}
+
+function restoreCampaignDraft() {
+    const draft = readCampaignDraft();
+    if (!draft) return;
+
+    withDraftPersistencePaused(() => {
+        const subjectInput = getSubjectInput();
+        if (subjectInput) {
+            subjectInput.value = String(draft.subject || '');
+        }
+
+        setEditorHtml(draft.body || '', { focus: false });
+        setSerializedCCEmails(Array.isArray(draft.ccEmails) ? draft.ccEmails.join(', ') : draft.ccEmails || '');
+
+        const ccInput = getCCEmailInput();
+        if (ccInput) {
+            ccInput.value = String(draft.pendingCCInput || '');
+        }
+        refreshCCEmailValidationUI();
+
+        Object.keys(INTERVAL_INPUT_CONFIG).forEach(id => {
+            setIntervalInputState(id, draft.intervalInputs?.[id]);
+        });
+
+        setSendMode(draft.sendMode, { render: false });
+
+        if (draft.schedule?.useNowPreset) {
+            const nowBtn = document.querySelector('.time-preset-btn[data-time="now"]');
+            if (nowBtn) {
+                selectTimePreset(nowBtn);
+            }
+        } else if (draft.schedule?.scheduledFor) {
+            const restoredDate = new Date(draft.schedule.scheduledFor);
+            if (!Number.isNaN(restoredDate.getTime())) {
+                scheduledDate = restoredDate;
+                scheduledDate.setSeconds(0);
+                scheduledDate.setMilliseconds(0);
+            }
+            document.querySelectorAll('.time-preset-btn').forEach(btn => btn.classList.remove('active'));
+            renderInlineCalendar();
+            renderInlineTime();
+            updateSendButtonLabel();
+        }
+
+        selectedFiles = Array.isArray(draft.files)
+            ? draft.files.map(restoreDraftFileItem).filter(Boolean)
+            : [];
+        uploadQueue = [];
+        refreshFileSubjects();
+        renderFileList();
+    });
+
+    if (hasMeaningfulDraftContent(draft)) {
+        showToast("Przywrócono szkic kampanii.", "success");
+    }
+    if (Number(draft.pendingUploadCount || 0) > 0) {
+        showToast("Część plików była jeszcze wgrywana. Dodaj je ponownie.", "warning");
+    }
+}
+
+function resetNewCampaignForm() {
+    withDraftPersistencePaused(() => {
+        selectedFiles = [];
+        uploadQueue = [];
+        cachedDelays = [];
+        emailVerificationStatuses = new Map();
+
+        const subjectInput = getSubjectInput();
+        if (subjectInput) {
+            subjectInput.value = '';
+        }
+
+        setSerializedCCEmails('');
+        const ccInput = getCCEmailInput();
+        if (ccInput) {
+            ccInput.value = '';
+        }
+        refreshCCEmailValidationUI();
+
+        setEditorHtml('', { focus: false });
+        resetIntervalInputsToDefault();
+        setSendMode('at_once', { render: false });
+        setDelayValidationState(true, 'at_once');
+
+        const nowBtn = document.querySelector('.time-preset-btn[data-time="now"]');
+        if (nowBtn) {
+            selectTimePreset(nowBtn);
+        } else {
+            scheduledDate = getNowRoundedToMinute();
+            renderInlineCalendar();
+            renderInlineTime();
+            updateSendButtonLabel();
+        }
+
+        renderFileList();
+    });
+
+    removeCampaignDraft();
+    applySendButtonState();
+}
+
 /* --- Form & File Logic --- */
+
+function getCCEmailInput() {
+    return document.getElementById('cc-emails-input');
+}
+
+function getCCHiddenInput() {
+    return document.getElementById('cc-emails-hidden');
+}
+
+function getCCEmailField() {
+    return document.getElementById('cc-email-field');
+}
+
+function getCCEmailChipList() {
+    return document.getElementById('cc-email-chip-list');
+}
+
+function getCCEmailError() {
+    return document.getElementById('cc-emails-error');
+}
+
+function normalizeCCEmailTokens(values) {
+    return values
+        .map(value => normalizeEmail(value))
+        .filter(Boolean);
+}
+
+function parseSerializedCCEmails(value) {
+    return normalizeCCEmailTokens(String(value || '').split(/[,\s;]+/));
+}
+
+function serializeCCEmails() {
+    return ccEmailChips.join(', ');
+}
+
+function syncCCHiddenInput() {
+    const hiddenInput = getCCHiddenInput();
+    if (hiddenInput) {
+        hiddenInput.value = serializeCCEmails();
+    }
+}
+
+function setCCEmailValues(values) {
+    const seen = new Set();
+    ccEmailChips = [];
+
+    normalizeCCEmailTokens(values).forEach(email => {
+        if (seen.has(email)) return;
+        seen.add(email);
+        ccEmailChips.push(email);
+    });
+
+    syncCCHiddenInput();
+    renderCCEmailChips();
+    requestEmailVerificationStatusUpdate();
+    scheduleDraftPersist();
+}
+
+function addCCEmailValues(values) {
+    let changed = false;
+    const seen = new Set(ccEmailChips);
+
+    normalizeCCEmailTokens(values).forEach(email => {
+        if (seen.has(email)) return;
+        seen.add(email);
+        ccEmailChips.push(email);
+        changed = true;
+    });
+
+    if (changed) {
+        syncCCHiddenInput();
+        renderCCEmailChips();
+        requestEmailVerificationStatusUpdate();
+        scheduleDraftPersist();
+    }
+
+    return changed;
+}
+
+function removeCCEmailAt(index) {
+    if (!Number.isInteger(index) || index < 0 || index >= ccEmailChips.length) return;
+    ccEmailChips.splice(index, 1);
+    syncCCHiddenInput();
+    renderCCEmailChips();
+    requestEmailVerificationStatusUpdate();
+    applySendButtonState();
+    scheduleDraftPersist();
+}
+
+function extractDelimitedCCEmails(rawValue) {
+    const source = String(rawValue || '');
+    const hasTrailingSeparator = /[,\n;]+$/.test(source);
+    const parts = source
+        .split(/[,\n;]+/)
+        .map(part => part.trim())
+        .filter(Boolean);
+
+    if (!parts.length) {
+        return { tokens: [], remainder: '' };
+    }
+
+    if (hasTrailingSeparator) {
+        return { tokens: parts, remainder: '' };
+    }
+
+    return {
+        tokens: parts.slice(0, -1),
+        remainder: parts[parts.length - 1] || ''
+    };
+}
+
+function getPendingCCEmailValue() {
+    return String(getCCEmailInput()?.value || '').trim();
+}
+
+function getInvalidCCEmails() {
+    return ccEmailChips.filter(email => !isValidEmail(email));
+}
+
+function getUnverifiedCCEmails() {
+    return ccEmailChips.filter(email => isValidEmail(email) && getEmailVerificationState(email) === 'unverified');
+}
+
+function areCCEmailsVerified() {
+    return ccEmailChips.every(email => getEmailVerificationState(email) === 'verified');
+}
+
+function refreshCCEmailValidationUI() {
+    const field = getCCEmailField();
+    const input = getCCEmailInput();
+    const errorEl = getCCEmailError();
+    const invalidEmails = getInvalidCCEmails();
+    const unverifiedEmails = getUnverifiedCCEmails();
+    const pendingValue = getPendingCCEmailValue();
+    const pendingInvalid = Boolean(pendingValue) && !isValidEmail(pendingValue);
+    const hasError = invalidEmails.length > 0 || unverifiedEmails.length > 0 || pendingInvalid;
+
+    field?.classList.toggle('invalid', hasError);
+    if (input) {
+        input.setAttribute('aria-invalid', String(hasError));
+    }
+
+    if (!errorEl) return;
+
+    if (!hasError) {
+        errorEl.textContent = '';
+        errorEl.classList.add('hidden');
+        return;
+    }
+
+    if (invalidEmails.length > 0) {
+        errorEl.textContent = `Nieprawidłowe adresy DW: ${invalidEmails.join(', ')}`;
+    } else if (unverifiedEmails.length > 0) {
+        errorEl.textContent = `Adresy DW spoza bazy: ${unverifiedEmails.join(', ')}`;
+    } else {
+        errorEl.textContent = 'Podaj poprawny adres email w polu DW.';
+    }
+    errorEl.classList.remove('hidden');
+}
+
+function getCCEmailChipStatusMarkup(email) {
+    if (!isValidEmail(email)) {
+        return `
+            <span class="cc-email-chip-status invalid" title="Nieprawidłowy email">
+                ${WARNING_ICON_SVG}
+            </span>
+        `;
+    }
+
+    const verification = getVerificationPresentation(email);
+    if (verification.iconType === 'verified') {
+        return `
+            <span class="cc-email-chip-status verified" title="Email zweryfikowany">
+                ${CHECK_ICON_SVG}
+            </span>
+        `;
+    }
+
+    if (verification.iconType === 'checking') {
+        return `
+            <span class="cc-email-chip-status checking" title="Sprawdzanie statusu">
+                <span class="email-status-spinner"></span>
+            </span>
+        `;
+    }
+
+    const encodedEmail = encodeURIComponent(email);
+    return `
+        <button type="button" class="cc-email-chip-status-btn unverified" data-cc-email="${encodedEmail}" title="Dodaj email do zweryfikowanych">
+            ${WARNING_ICON_SVG}
+        </button>
+    `;
+}
+
+function renderCCEmailChips() {
+    const chipList = getCCEmailChipList();
+    if (chipList) {
+        chipList.innerHTML = ccEmailChips.map((email, index) => {
+            const safeEmail = escapeHTML(email);
+            let chipClass = 'is-invalid';
+            if (isValidEmail(email)) {
+                const verification = getVerificationPresentation(email);
+                if (verification.iconType === 'verified') chipClass = 'is-verified';
+                else if (verification.iconType === 'checking') chipClass = 'is-checking';
+                else chipClass = 'is-unverified';
+            }
+            return `
+                <span class="cc-email-chip ${chipClass}">
+                    ${getCCEmailChipStatusMarkup(email)}
+                    <span class="cc-email-chip-text" title="${safeEmail}">${safeEmail}</span>
+                    <button type="button" class="cc-email-chip-remove" data-cc-index="${index}" aria-label="Usuń ${safeEmail}">
+                        ×
+                    </button>
+                </span>
+            `;
+        }).join('');
+    }
+
+    getCCEmailField()?.classList.toggle('has-values', ccEmailChips.length > 0);
+    refreshCCEmailValidationUI();
+}
+
+function commitCCEmailInput({ force = false } = {}) {
+    const input = getCCEmailInput();
+    if (!input) return false;
+
+    const rawValue = String(input.value || '');
+    let tokens = [];
+    let remainder = '';
+
+    if (force) {
+        tokens = parseSerializedCCEmails(rawValue);
+    } else {
+        const extracted = extractDelimitedCCEmails(rawValue);
+        tokens = normalizeCCEmailTokens(extracted.tokens);
+        remainder = extracted.remainder;
+    }
+
+    const changed = addCCEmailValues(tokens);
+    input.value = force ? '' : remainder;
+    refreshCCEmailValidationUI();
+    applySendButtonState();
+    scheduleDraftPersist();
+    return changed;
+}
+
+function areCCEmailsValid() {
+    const invalidEmails = getInvalidCCEmails();
+    if (invalidEmails.length > 0) return false;
+
+    const pendingValue = getPendingCCEmailValue();
+    if (!pendingValue) return true;
+    return isValidEmail(pendingValue);
+}
+
+function getSerializedCCEmails() {
+    syncCCHiddenInput();
+    return getCCHiddenInput()?.value || '';
+}
+
+function setSerializedCCEmails(value) {
+    const input = getCCEmailInput();
+    if (input) {
+        input.value = '';
+    }
+    setCCEmailValues(parseSerializedCCEmails(value));
+    applySendButtonState();
+    scheduleDraftPersist();
+}
+
+function setupCCEmailInput() {
+    const field = getCCEmailField();
+    const input = getCCEmailInput();
+    if (!field || !input) return;
+
+    input.setAttribute('aria-describedby', 'cc-emails-help cc-emails-error');
+
+    field.addEventListener('click', (event) => {
+        const verifyBtn = event.target.closest('.cc-email-chip-status-btn');
+        if (verifyBtn instanceof HTMLButtonElement) {
+            const email = decodeURIComponent(verifyBtn.dataset.ccEmail || '');
+            showConfirmation(
+                "Weryfikacja emaila",
+                `Czy dodać <strong>${escapeHTML(email)}</strong> do zweryfikowanych maili?`,
+                async () => {
+                    await verifyEmailAddress(email);
+                },
+                { allowHtml: true }
+            );
+            input.focus();
+            return;
+        }
+
+        const removeBtn = event.target.closest('.cc-email-chip-remove');
+        if (removeBtn instanceof HTMLButtonElement) {
+            const index = Number.parseInt(removeBtn.dataset.ccIndex || '', 10);
+            removeCCEmailAt(index);
+            input.focus();
+            return;
+        }
+        input.focus();
+    });
+
+    input.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter' || event.key === ',' || event.key === ';') {
+            event.preventDefault();
+            commitCCEmailInput({ force: true });
+            return;
+        }
+
+        if (event.key === 'Tab' && input.value.trim()) {
+            commitCCEmailInput({ force: true });
+            return;
+        }
+
+        if (event.key === 'Backspace' && !input.value && ccEmailChips.length > 0) {
+            event.preventDefault();
+            removeCCEmailAt(ccEmailChips.length - 1);
+        }
+    });
+
+    input.addEventListener('input', () => {
+        commitCCEmailInput();
+        refreshCCEmailValidationUI();
+        applySendButtonState();
+        scheduleDraftPersist();
+    });
+
+    input.addEventListener('blur', () => {
+        commitCCEmailInput({ force: true });
+        scheduleDraftPersist();
+    });
+
+    setCCEmailValues(parseSerializedCCEmails(getCCHiddenInput()?.value || ''));
+}
 
 function normalizeSpaces(value) {
     return String(value || '').replace(/\s+/g, ' ').trim();
+}
+
+function formatFileSize(bytes) {
+    const size = Number(bytes) || 0;
+    if (size < 1024) return `${size} B`;
+    if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
+    return `${(size / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 function getSubjectInput() {
@@ -516,16 +1225,20 @@ async function fetchEmailVerificationStatuses() {
     if (!isActive) return;
 
     const requestedEmails = Array.from(new Set(
-        selectedFiles
-            .map(file => normalizeEmail(file.email))
+        [
+            ...selectedFiles.map(file => normalizeEmail(file.email)),
+            ...ccEmailChips.map(email => normalizeEmail(email))
+        ]
             .filter(email => isValidEmail(email))
     ));
 
     if (requestedEmails.length === 0) {
         if (emailVerificationStatuses.size > 0) {
             emailVerificationStatuses = new Map();
+            renderCCEmailChips();
             renderFileListWithDelays();
         } else {
+            renderCCEmailChips();
             applySendButtonState();
         }
         return;
@@ -543,6 +1256,7 @@ async function fetchEmailVerificationStatuses() {
         }
     });
 
+    renderCCEmailChips();
     renderFileListWithDelays();
 
     const requestId = ++emailVerificationRequestSeq;
@@ -573,6 +1287,7 @@ async function fetchEmailVerificationStatuses() {
         });
     }
 
+    renderCCEmailChips();
     renderFileListWithDelays();
 }
 
@@ -602,6 +1317,7 @@ async function verifyEmailAddress(email) {
         }
 
         emailVerificationStatuses.set(normalized, 'verified');
+        renderCCEmailChips();
         renderFileListWithDelays();
         showToast("Email został zweryfikowany.", "success");
         window.dispatchEvent(new CustomEvent('verified-emails:changed'));
@@ -632,7 +1348,9 @@ function setupForms() {
     const dropArea = document.getElementById("drop-area");
     const subjectInput = getSubjectInput();
     const personalizationTokenButtons = getPersonalizationTokenButtons();
+    const clearDraftBtn = document.getElementById('btn-clear-campaign-draft');
 
+    setupCCEmailInput();
     updateFileListLabel();
     refreshFileSubjects(true);
     applySendButtonState();
@@ -645,6 +1363,7 @@ function setupForms() {
         subjectInput.addEventListener('input', () => {
             refreshFileSubjects();
             renderFileList();
+            scheduleDraftPersist();
         });
     }
 
@@ -706,6 +1425,7 @@ function setupForms() {
     window.removeFile = (id) => {
         selectedFiles = selectedFiles.filter(f => f.id !== id);
         renderFileList();
+        scheduleDraftPersist();
     };
 
     window.updateFileEmail = (id, newEmail) => {
@@ -736,6 +1456,7 @@ function setupForms() {
 
         applySendButtonState();
         requestEmailVerificationStatusUpdate(EMAIL_VERIFICATION_TYPING_DEBOUNCE_MS);
+        scheduleDraftPersist();
     };
 
     window.updateFileSubject = (id, newSubject) => {
@@ -745,6 +1466,7 @@ function setupForms() {
             f.subjectEdited = true;
         }
         applySendButtonState();
+        scheduleDraftPersist();
     };
 
     window.verifyFileEmail = (id) => {
@@ -771,6 +1493,17 @@ function setupForms() {
         submitCampaign();
     });
 
+    clearDraftBtn?.addEventListener('click', () => {
+        showConfirmation(
+            "Wyczyść szkic",
+            "Czy na pewno wyczyścić cały szkic kampanii?",
+            () => {
+                resetNewCampaignForm();
+                showToast("Szkic kampanii został wyczyszczony.", "success");
+            }
+        );
+    });
+
 }
 
 function handleFiles(files) {
@@ -787,7 +1520,8 @@ function handleFiles(files) {
             status: 'queued',
             progress: 0,
             uploadId: null,
-            sha256: null
+            sha256: null,
+            errorMessage: ''
         };
         fileItem.subject = buildRecipientSubject(subjectTemplate, fileItem);
         selectedFiles.push(fileItem);
@@ -795,6 +1529,7 @@ function handleFiles(files) {
     });
 
     renderFileList();
+    scheduleDraftPersist();
     processUploadQueue();
 }
 
@@ -813,6 +1548,7 @@ function startUpload(fileItem) {
     fileItem.status = 'uploading';
     fileItem.progress = 10;
     renderFileList();
+    scheduleDraftPersist();
 
     uploadSingleFile(fileItem)
         .finally(() => {
@@ -846,6 +1582,7 @@ async function uploadSingleFile(fileItem) {
             fileItem.email = data.email;
             fileItem.uploadId = data.upload_id;
             fileItem.sha256 = data.sha256;
+            fileItem.errorMessage = '';
             if (!fileItem.subjectEdited) {
                 const template = getSubjectTemplate();
                 fileItem.subject = buildRecipientSubject(template, fileItem);
@@ -853,14 +1590,18 @@ async function uploadSingleFile(fileItem) {
             fileItem.status = 'uploaded';
             fileItem.progress = 100;
         } else {
+            const errData = await res.json().catch(() => ({}));
             fileItem.status = 'error';
             fileItem.progress = 0;
+            fileItem.errorMessage = errData.detail || 'Nie udało się wgrać pliku.';
         }
     } catch (err) {
         console.error('Upload error:', err);
         fileItem.status = 'error';
         fileItem.progress = 0;
+        fileItem.errorMessage = 'Nie udało się wgrać pliku.';
     }
+    scheduleDraftPersist();
 }
 
 // Cached delay data
@@ -1192,24 +1933,14 @@ function renderFileListWithDelays() {
         const uploadingClass = f.status === 'uploading' ? 'uploading' : '';
         const verification = getVerificationPresentation(f.email);
         const progressStyle = f.status === 'uploading' ? `--progress: ${f.progress}%` : '';
-        const warningIconSvg = `
-            <svg viewBox="0 0 20 20" aria-hidden="true">
-                <path d="M10 2.5 18 17.5H2L10 2.5z" fill="#ef4444"></path>
-                <path d="M10 7v5" stroke="#ffffff" stroke-width="2" stroke-linecap="round"></path>
-                <circle cx="10" cy="14.5" r="1.1" fill="#ffffff"></circle>
-            </svg>
-        `;
-        const checkIconSvg = `
-            <svg viewBox="0 0 20 20" aria-hidden="true">
-                <circle cx="10" cy="10" r="8" fill="#22c55e"></circle>
-                <path d="M6 10.2l2.4 2.4L14 7" stroke="#ffffff" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"></path>
-            </svg>
-        `;
         const statusIcon = verification.iconType === 'verified'
-            ? `<span class="email-status-indicator verified" title="Email zweryfikowany">${checkIconSvg}</span>`
+            ? `<span class="email-status-indicator verified" title="Email zweryfikowany">${CHECK_ICON_SVG}</span>`
             : verification.iconType === 'checking'
                 ? `<span class="email-status-indicator checking" title="Sprawdzanie statusu"><span class="email-status-spinner"></span></span>`
-                : `<button type="button" class="email-status-btn unverified" onclick="verifyFileEmail('${f.id}')" title="Zweryfikuj email">${warningIconSvg}</button>`;
+                : `<button type="button" class="email-status-btn unverified" onclick="verifyFileEmail('${f.id}')" title="Zweryfikuj email">${WARNING_ICON_SVG}</button>`;
+        const uploadNote = f.status === 'error'
+            ? `<div class="file-upload-note file-upload-note-error">${escapeHTML(f.errorMessage || 'Nie udało się wgrać pliku.')}</div>`
+            : '';
 
         html += `
         <tr id="file-${f.id}" class="${uploadingClass}" style="${progressStyle}">
@@ -1219,9 +1950,10 @@ function renderFileListWithDelays() {
                         <path d="M14 14V4.5L9.5 0H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2zM9.5 3A1.5 1.5 0 0 0 11 4.5h2V14a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V2a1 1 0 0 1 1-1h5.5v2z"/>
                     </svg>
                     <span title="${escapeHTML(f.file.name)}">${escapeHTML(f.file.name)}</span>
-                    <small class="text-muted">(${(f.file.size / 1024).toFixed(1)} KB)</small>
+                    <small class="text-muted">(${formatFileSize(f.file.size)})</small>
                     ${tickIcon}
                 </div>
+                ${uploadNote}
             </td>
             <td class="col-subject">
                 <input type="text" class="file-subject-input" data-file-id="${escapeHTML(f.id)}" value="${escapeHTML(f.subject || '')}" placeholder="Temat..." oninput="updateFileSubject('${f.id}', this.value)">
@@ -1344,12 +2076,14 @@ function setupInlineSchedule() {
         renderInlineCalendar();
         applyScheduleSpacing();
         updateSendButtonLabel();
+        scheduleDraftPersist();
     });
     document.getElementById('inline-dp-next-month').addEventListener('click', () => {
         scheduledDate.setMonth(scheduledDate.getMonth() + 1);
         renderInlineCalendar();
         applyScheduleSpacing();
         updateSendButtonLabel();
+        scheduleDraftPersist();
     });
 
     // Time Navigation
@@ -1418,18 +2152,19 @@ function setupInlineSchedule() {
 
     tiles.forEach(t => {
         t.addEventListener('click', () => {
-            tiles.forEach(x => x.classList.remove('active'));
-            t.classList.add('active');
             const mode = t.dataset.mode;
-            document.getElementById('interval-fields').classList.toggle('hidden', mode !== 'interval');
-            document.getElementById('duration-fields').classList.toggle('hidden', mode !== 'duration');
-            renderFileList(); // Update delays
+            setSendMode(mode);
             scrollModeFieldsIntoView(mode);
+            scheduleDraftPersist();
         });
     });
 
-    setupIntervalUnitSelects(renderFileList);
-    setupIntervalInputs(renderFileList);
+    const handleIntervalConfigChange = () => {
+        renderFileList();
+        scheduleDraftPersist();
+    };
+    setupIntervalUnitSelects(handleIntervalConfigChange);
+    setupIntervalInputs(handleIntervalConfigChange);
 
     applyScheduleSpacing();
     window.addEventListener('resize', applyScheduleSpacing);
@@ -1466,6 +2201,7 @@ function adjustTime(unit, delta) {
     }
     renderInlineTime();
     updateSendButtonLabel();
+    scheduleDraftPersist();
 }
 
 function setTimeInput(unit, val) {
@@ -1488,6 +2224,7 @@ function setTimeInput(unit, val) {
     }
     renderInlineTime();
     updateSendButtonLabel();
+    scheduleDraftPersist();
 }
 
 function selectTimePreset(btn) {
@@ -1513,6 +2250,7 @@ function selectTimePreset(btn) {
     renderInlineCalendar();
     renderInlineTime();
     updateSendButtonLabel();
+    scheduleDraftPersist();
 }
 
 function renderInlineTime() {
@@ -1588,6 +2326,7 @@ function renderInlineCalendar() {
 
                 renderInlineCalendar();
                 updateSendButtonLabel();
+                scheduleDraftPersist();
             };
         }
         grid.appendChild(d);
@@ -1657,6 +2396,8 @@ function applySendButtonState() {
     if (!btn) return true;
 
     const subject = normalizeSpaces(getSubjectInput()?.value || '');
+    const ccValid = areCCEmailsValid();
+    const ccVerified = areCCEmailsVerified();
     const scheduleValid = validateScheduleDateTime();
     const emailsValid = areFileEmailsValid();
     const emailsVerified = areFileEmailsVerified();
@@ -1665,6 +2406,8 @@ function applySendButtonState() {
     const isValid = scheduleValid
         && delayValidationState.isValid
         && Boolean(subject)
+        && ccValid
+        && ccVerified
         && emailsValid
         && emailsVerified
         && subjectsValid
@@ -1699,7 +2442,8 @@ function updateSendButtonLabel() {
 
 async function submitCampaign() {
     const subject = normalizeSpaces(getSubjectInput()?.value || '');
-    const ccEmails = document.querySelector('input[name="cc_emails"]').value;
+    commitCCEmailInput({ force: true });
+    const ccEmails = getSerializedCCEmails();
     const body = getEditorHtml();
 
     if (!subject || getEditorText().length === 0) {
@@ -1709,6 +2453,16 @@ async function submitCampaign() {
 
     if (selectedFiles.length === 0) {
         showToast("Dodaj przynajmniej jeden plik.", "warning");
+        return;
+    }
+
+    if (!areCCEmailsValid()) {
+        showToast("Popraw adresy w polu DW.", "warning");
+        return;
+    }
+
+    if (!areCCEmailsVerified()) {
+        showToast("Wszystkie adresy DW muszą być zweryfikowane.", "warning");
         return;
     }
 
@@ -1800,6 +2554,7 @@ async function submitCampaign() {
 
         const data = await res.json();
 
+        removeCampaignDraft();
         showToast("Zadanie zostało utworzone.", "success");
         window.dispatchEvent(new CustomEvent('notifications:refresh', {
             detail: { reason: 'campaign_created', campaignId: data.campaign_id }
@@ -1880,10 +2635,11 @@ window.selectPreset = (id) => {
     const p = currentPresets.find(x => x.id === id);
     if (p) {
         document.querySelector('input[name="subject"]').value = p.subject;
-        document.querySelector('input[name="cc_emails"]').value = p.cc_emails || '';
+        setSerializedCCEmails(p.cc_emails || '');
         refreshFileSubjects(true);
         renderFileList();
         setEditorHtml(p.body);
+        scheduleDraftPersist();
         modal.classList.add("hidden");
     }
 }
@@ -1901,9 +2657,15 @@ async function savePreset() {
     const name = document.getElementById("preset-name-input").value;
     if (!name) { showToast("Podaj nazwę", "warning"); return; }
 
+    commitCCEmailInput({ force: true });
+    if (!areCCEmailsValid()) {
+        showToast("Popraw adresy w polu DW przed zapisem.", "warning");
+        return;
+    }
+
     const subject = document.querySelector('input[name="subject"]').value;
     const body = getEditorHtml();
-    const cc = document.querySelector('input[name="cc_emails"]').value;
+    const cc = getSerializedCCEmails();
 
     try {
         const res = await fetch(`${API_URL}/presets`, {

@@ -122,7 +122,10 @@ async function mountRoute(route, url, { fetchHtml } = {}) {
     }
 
     if (fetchHtml) {
-        const res = await fetch(url.pathname, { headers: { 'X-Requested-With': 'spa' } });
+        const res = await fetch(url.pathname, {
+            cache: 'no-store',
+            headers: { 'X-Requested-With': 'spa' }
+        });
         if (!res.ok) {
             window.location.href = url.href;
             return;

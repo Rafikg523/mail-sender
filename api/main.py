@@ -255,8 +255,23 @@ def sanitize_filename(name: str) -> str:
     return name
 
 
-def dedupe_path(base_dir: str, filename: str) -> tuple[str, str]:
-    safe_name = sanitize_filename(filename)
+def build_fallback_storage_filename(name: str, default_stem: str = "attachment") -> str:
+    raw_name = os.path.basename(name or "").replace("\x00", "")
+    _base, raw_ext = os.path.splitext(raw_name)
+    ext = re.sub(r"[^A-Za-z0-9]+", "", raw_ext.lstrip("."))[:16]
+    safe_stem = sanitize_filename(default_stem) or "attachment"
+    return f"{safe_stem}.{ext}" if ext else safe_stem
+
+
+def normalize_storage_filename(name: str, default_stem: str = "attachment") -> str:
+    try:
+        return sanitize_filename(name)
+    except HTTPException:
+        return build_fallback_storage_filename(name, default_stem)
+
+
+def dedupe_path(base_dir: str, filename: str, default_stem: str = "attachment") -> tuple[str, str]:
+    safe_name = normalize_storage_filename(filename, default_stem)
     candidate = os.path.join(base_dir, safe_name)
     if not os.path.exists(candidate):
         return candidate, safe_name
@@ -1049,7 +1064,7 @@ async def pre_upload_file(
     temp_dir = os.path.join(UPLOAD_DIR, "temp")
     os.makedirs(temp_dir, exist_ok=True)
 
-    safe_name = sanitize_filename(file.filename)
+    safe_name = normalize_storage_filename(file.filename, "upload")
     ext = os.path.splitext(safe_name)[1]
     upload_id = f"{uuid.uuid4().hex}{ext}"
     save_path = os.path.join(temp_dir, upload_id)
