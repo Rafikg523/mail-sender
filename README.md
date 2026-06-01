@@ -1,107 +1,129 @@
 # Mail Sender
 
-Nowoczesna aplikacja do masowej wysyłki maili (Cold Mailing) z obsługą załączników, szablonów i śledzeniem historii.
+Aplikacja webowa do planowania i obsługi kampanii e-mail z kolejką wysyłki, załącznikami, historią oraz statusem przetwarzania wiadomości.
 
-## 🚀 Funkcjonalności
+> Używaj projektu wyłącznie do legalnej komunikacji e-mail. Przed wysyłką upewnij się, że masz odpowiednią podstawę prawną, zgody odbiorców oraz przestrzegasz limitów i regulaminu dostawcy SMTP.
 
-- **Masowa wysyłka**: Wysyłanie spersonalizowanych maili do listy odbiorców z plików `.xlsx`.
-- **Obsługa załączników**: Możliwość wysyłania unikalnych załączników do każdego odbiorcy lub jednego pliku do wszystkich.
-- **Edytor HTML**: Bogaty edytor tekstu (Quill.js) do tworzenia treści wiadomości.
-- **Szablony**: Zapisywanie i wczytywanie szablonów wiadomości.
-- **Historia i Śledzenie**: 
-  - Pełna historia wysłanych kampanii.
-  - Statusy wysyłki (Oczekuje, Wysłano, Błąd).
-  - Podgląd treści wysłanych wiadomości.
-  - Możliwość pobrania wysłanych załączników.
-- **Retencja Danych**: Automatyczne usuwanie historii i plików starszych niż X dni (domyślnie 30).
-- **Statystyki**: Licznik zaoszczędzonego czasu dzięki automatyzacji.
+## Funkcje
 
-## 🛠️ Technologie
+- Tworzenie kampanii e-mail z poziomu przeglądarki.
+- Personalizacja adresów i tematów na podstawie danych odbiorców.
+- Obsługa załączników, w tym osobnych plików dla różnych odbiorców.
+- Kolejkowanie wysyłki przez Redis i worker Pythona.
+- Planowanie kampanii na późniejszy termin.
+- Pauzowanie, wznawianie i usuwanie kampanii.
+- Historia wysyłek, statusy wiadomości i podgląd szczegółów.
+- Retencja danych oraz czyszczenie starych kampanii i plików.
+- Weryfikacja oraz zapamiętywanie adresów e-mail używanych w kampaniach.
 
-- **Backend**: Python (FastAPI), SQLAlchemy, RQ (Redis Queue).
-- **Frontend**: HTML5, CSS3, Vanilla JS.
-- **Baza danych**: PostgreSQL.
-- **Kolejkowanie**: Redis (LIST/STREAM/ZSET).
-- **Infrastruktura**: Docker & Docker Compose.
+## Technologie
 
-## ⚙️ Konfiguracja
+- Backend: Python, FastAPI, SQLAlchemy.
+- Worker i scheduler: Python, Redis.
+- Frontend: HTML, CSS, Vanilla JavaScript, TinyMCE/Quill.
+- Baza danych: PostgreSQL.
+- Infrastruktura: Docker, Docker Compose, Nginx.
 
-Aplikacja konfigurowana jest przez plik `.env`.
+## Wymagania
 
-Przykładowy plik `.env`:
-```ini
-POSTGRES_DB=mails
-POSTGRES_USER=mails
-POSTGRES_PASSWORD=change_me
-DATABASE_URL=postgresql+psycopg2://mails:change_me@postgres:5432/mails
+- Docker
+- Docker Compose
+- Konto SMTP lub testowy serwer SMTP
 
-REDIS_URL=redis://redis:6379/0
-UPLOAD_DIR=/data/uploads
-DOMAIN=gmail.com
+## Konfiguracja
 
-# Konfiguracja SMTP (Wysyłka maili)
-SMTP_HOST=smtp.example.com
-SMTP_PORT=587
-SMTP_USER=no-reply@example.com
-SMTP_PASS=change_me
-SMTP_FROM=no-reply@example.com
-SMTP_STARTTLS=1
-
-# Przerwa i retry
-DEFAULT_DELAY_SECONDS=0
-DEFAULT_DELAY_VARIANCE_SECONDS=0
-MAX_RETRIES=3
-RETRY_BASE_SECONDS=30
-RETRY_MAX_SECONDS=300
-
-# Limity i konserwacja
-EVENT_STREAM_MAXLEN=1000
-TEMP_UPLOAD_RETENTION_HOURS=24
-MAX_FILENAME_LENGTH=160
-WORKER_LOCK_TTL_MS=300000
-SMTP_IDLE_TIMEOUT_SECONDS=300
-MAX_ERROR_LENGTH=1000
-GLOBAL_SEND_MIN_INTERVAL_MS=0
-GLOBAL_MAX_SENDS_PER_MINUTE=0
-GLOBAL_MAX_SENDS_PER_DAY=0
-WORKER_MAX_CAMPAIGN_THREADS=0
-
-# Retencja historii w dniach (domyślnie 30)
-RETENTION_DAYS=30
-```
-
-## 🚀 Uruchomienie
-
-1. Upewnij się, że masz zainstalowanego **Dockera** i **Docker Compose**.
-2. Skonfiguruj plik `.env`.
-3. Uruchom aplikację:
+Skopiuj przykładową konfigurację i uzupełnij własne wartości:
 
 ```bash
-docker-compose up -d --build
+cp .env.example .env
 ```
 
-Aplikacja będzie dostępna pod adresem: [http://localhost:8081](http://localhost:8081)
+Najważniejsze zmienne:
 
-## 🧹 Czyszczenie Historii
+| Zmienna | Opis |
+| --- | --- |
+| `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD` | Dane bazy PostgreSQL. |
+| `DATABASE_URL` | Połączenie SQLAlchemy do PostgreSQL. |
+| `REDIS_URL` | Połączenie z Redisem. |
+| `UPLOAD_DIR` | Katalog na przesłane pliki wewnątrz kontenerów. |
+| `DOMAIN` | Domyślna domena używana przy generowaniu adresów e-mail. |
+| `CORS_ALLOW_ORIGINS` | Dozwolone originy CORS, oddzielone przecinkami. Lokalnie może zostać `*`. |
+| `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM` | Konfiguracja serwera SMTP. |
+| `SMTP_DISABLED` | Ustaw `1`, aby uruchomić aplikację bez realnej wysyłki maili. |
+| `GLOBAL_MAX_SENDS_PER_MINUTE`, `GLOBAL_MAX_SENDS_PER_DAY` | Globalne limity wysyłki. |
+| `RETENTION_DAYS` | Liczba dni przechowywania historii i plików. |
 
-### Automatyczne
-Aplikacja automatycznie usuwa kampanie i pliki starsze niż `RETENTION_DAYS` (domyślnie 30) przy każdym uruchomieniu kontenera `api`.
+Przy pierwszym uruchomieniu publicznej kopii zostaw `SMTP_DISABLED=1`, dopóki nie sprawdzisz konfiguracji i limitów.
 
-### Ręczne (Natychmiastowe usunięcie wszystkiego)
-Aby wyczyścić całą historię natychmiast, możesz uruchomić skrypt czyszczący z ustawionym limitem 0 dni wewnątrz kontenera API:
+## Uruchomienie
+
+```bash
+docker compose up -d --build
+```
+
+Jeśli chcesz sprawdzić konfigurację Compose na innym pliku niż `.env`, ustaw:
+
+```bash
+APP_ENV_FILE=.env.example docker compose --env-file .env.example config
+```
+
+Po starcie usługi będą dostępne pod adresami:
+
+- Frontend: <http://localhost:8081>
+- API: <http://localhost:8080>
+- Healthcheck API: <http://localhost:8080/health>
+
+Logi możesz podejrzeć komendą:
+
+```bash
+docker compose logs -f
+```
+
+Zatrzymanie aplikacji:
+
+```bash
+docker compose down
+```
+
+Zatrzymanie aplikacji razem z usunięciem wolumenów PostgreSQL, Redis i uploadów:
+
+```bash
+docker compose down -v
+```
+
+## Dane wejściowe
+
+Projekt zawiera przykładowy plik `web/recipients.csv` z testowymi adresami. W realnym użyciu przygotuj własny plik z odbiorcami i sprawdź go przed wysyłką kampanii.
+
+## Czyszczenie historii
+
+Aplikacja usuwa kampanie i pliki starsze niż `RETENTION_DAYS` podczas startu kontenera `api`.
+
+Aby natychmiast usunąć całą historię, uruchom:
 
 ```bash
 docker compose run --rm -e RETENTION_DAYS=0 api python -c "from main import cleanup_old_data, init_db; init_db(); cleanup_old_data()"
 ```
-*Uwaga: Powyższa komenda bezpowrotnie usunie wszystkie kampanie i pliki.*
 
-## 📂 Struktura Projektu
+Ta operacja usuwa dane bezpowrotnie.
 
-- `api/` - Backend aplikacji (FastAPI).
-- `web/` - Frontend aplikacji (Serwer statyczny Nginx/Apache lub prosty serwer plików).
-- `worker/` - Worker przetwarzający kolejkę wysyłki maili.
-- `docker-compose.yml` - Definicja usług.
-- `README.md` - Dokumentacja projektu.
+## Bezpieczeństwo przed publikacją
 
----
-Autor: Rafikg
+- Nie commituj pliku `.env`, haseł SMTP, tokenów ani prawdziwych list odbiorców.
+- Przed publicznym wdrożeniem ogranicz `CORS_ALLOW_ORIGINS` do konkretnych domen.
+- Ustaw limity wysyłki, aby nie przekroczyć ograniczeń dostawcy SMTP.
+- Nie publikuj prawdziwych stopk, danych firmowych ani numerów telefonów w szablonach.
+- Sprawdź zgodność wysyłki z RODO, CAN-SPAM, ePrivacy i regulaminem dostawcy poczty.
+
+## Struktura projektu
+
+```text
+api/      Backend FastAPI.
+shared/   Wspólne helpery Pythona.
+web/      Frontend statyczny serwowany przez Nginx.
+worker/   Worker wysyłkowy i scheduler kampanii.
+```
+
+## Licencja
+
+Projekt jest udostępniany na licencji MIT. Szczegóły znajdują się w pliku `LICENSE`.

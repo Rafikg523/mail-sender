@@ -37,6 +37,11 @@ MAX_FILE_SIZE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024
 EVENT_STREAM_MAXLEN = int(os.environ.get("EVENT_STREAM_MAXLEN", "1000"))
 TEMP_UPLOAD_RETENTION_HOURS = int(os.environ.get("TEMP_UPLOAD_RETENTION_HOURS", "24"))
 MAX_FILENAME_LENGTH = int(os.environ.get("MAX_FILENAME_LENGTH", "160"))
+CORS_ALLOW_ORIGINS = [
+    origin.strip()
+    for origin in os.environ.get("CORS_ALLOW_ORIGINS", "*").split(",")
+    if origin.strip()
+]
 
 engine = create_engine(DATABASE_URL, pool_pre_ping=True)
 redis_conn = Redis.from_url(REDIS_URL, decode_responses=True)
@@ -51,8 +56,8 @@ app = FastAPI()
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # TODO: W produkcji zmień na konkretne domeny
-    allow_credentials=False,  # Musi być False gdy allow_origins="*"
+    allow_origins=CORS_ALLOW_ORIGINS,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )

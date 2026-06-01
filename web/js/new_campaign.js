@@ -14,7 +14,8 @@ const PERSONALIZATION_FIELDS = Object.freeze({
     first_name: { token: '[imie]' }
 });
 const PERSONALIZATION_TOKENS = Object.values(PERSONALIZATION_FIELDS).map(field => field.token);
-const SIGNATURE_TEMPLATE_URL = './signatures/marcin_kowalski.html';
+const SIGNATURE_TEMPLATE_URL = './signatures/example_company.html';
+const SIGNATURE_TEMPLATE_MARKER = 'data-mail-sender-signature="example-company"';
 let currentPresets = [];
 let modal, presetList, saveModal;
 let isActive = false;
@@ -265,7 +266,7 @@ function setEditorHtml(value, options = {}) {
 
 async function insertCompanySignature() {
     const currentHtml = getEditorHtml();
-    if (currentHtml.includes('marcin.kowalski@example.com')) {
+    if (currentHtml.includes(SIGNATURE_TEMPLATE_MARKER)) {
         showToast("Podpis jest już dodany.", "warning");
         return;
     }

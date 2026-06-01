@@ -11,6 +11,15 @@ __pycache__/
 .Python
 .venv/
 venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Generated test payloads / local data
+test/
+test_emails/
+uploads/
+data/
 
 # IDE
 .idea/
