@@ -232,20 +232,44 @@ ALLOWED_CSS_PROPERTIES = [
 ]
 CSS_SANITIZER = CSSSanitizer(allowed_css_properties=ALLOWED_CSS_PROPERTIES)
 
+INLINE_DATA_IMAGE_SRC_RE = re.compile(
+    r"(<img\b[^>]*?\bsrc=['\"])(data:image/[a-zA-Z0-9.+-]+;base64,[^'\"]+)(['\"][^>]*>)",
+    re.IGNORECASE,
+)
+
+
+def protect_inline_data_images(value: str) -> tuple[str, dict[str, str]]:
+    inline_images: dict[str, str] = {}
+
+    def replace(match: re.Match) -> str:
+        placeholder = f"https://mail-sender.invalid/inline-image-{len(inline_images)}"
+        inline_images[placeholder] = match.group(2)
+        return f"{match.group(1)}{placeholder}{match.group(3)}"
+
+    return INLINE_DATA_IMAGE_SRC_RE.sub(replace, value or ""), inline_images
+
+
+def restore_inline_data_images(value: str, inline_images: dict[str, str]) -> str:
+    for placeholder, data_src in inline_images.items():
+        value = value.replace(placeholder, data_src)
+    return value
+
 FILENAME_SAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
 UPLOAD_ID_RE = re.compile(r"^[A-Za-z0-9._-]{8,200}$")
 EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
 
 
 def sanitize_html(value: str) -> str:
-    return bleach.clean(
-        value or "",
+    protected_value, inline_images = protect_inline_data_images(value or "")
+    cleaned = bleach.clean(
+        protected_value,
         tags=ALLOWED_HTML_TAGS,
         attributes=ALLOWED_HTML_ATTRS,
         protocols=ALLOWED_HTML_PROTOCOLS,
         css_sanitizer=CSS_SANITIZER,
         strip=True,
     )
+    return restore_inline_data_images(cleaned, inline_images)
 
 
 def sanitize_filename(name: str) -> str:

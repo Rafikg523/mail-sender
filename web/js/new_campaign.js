@@ -201,6 +201,26 @@ async function initEditor() {
         elementpath: false,
         plugins: 'autoresize advlist autolink lists link image charmap preview searchreplace visualblocks code fullscreen insertdatetime table help wordcount',
         toolbar: 'undo redo | blocks fontfamily fontsize | bold italic underline strikethrough forecolor backcolor | alignleft aligncenter alignright alignjustify | bullist numlist outdent indent | link image table | removeformat code fullscreen',
+        paste_data_images: true,
+        automatic_uploads: false,
+        images_file_types: 'jpeg,jpg,jpe,png,gif,webp',
+        file_picker_types: 'image',
+        file_picker_callback: (callback, value, meta) => {
+            if (meta.filetype !== 'image') return;
+
+            const input = document.createElement('input');
+            input.type = 'file';
+            input.accept = 'image/png,image/jpeg,image/gif,image/webp';
+            input.onchange = () => {
+                const file = input.files?.[0];
+                if (!file) return;
+
+                const reader = new FileReader();
+                reader.onload = () => callback(String(reader.result || ''), { alt: file.name, title: file.name });
+                reader.readAsDataURL(file);
+            };
+            input.click();
+        },
         extended_valid_elements: '*[*]',
         valid_children: '+body[style]',
         directionality: 'ltr',
@@ -254,7 +274,7 @@ function getEditorHtml() {
 function setEditorHtml(value, options = {}) {
     if (!richEditor) return;
     const shouldFocus = options.focus !== false;
-    richEditor.setContent(value || '');
+    richEditor.setContent(value || '', { format: 'html' });
     if (shouldFocus) {
         richEditor.focus();
     }
@@ -283,7 +303,14 @@ async function insertCompanySignature() {
         }
 
         const separator = currentHtml ? '<p><br></p>' : '';
-        setEditorHtml(`${currentHtml}${separator}${signatureHtml}`);
+        if (richEditor.insertContent) {
+            richEditor.focus();
+            richEditor.selection.select(richEditor.getBody(), true);
+            richEditor.selection.collapse(false);
+            richEditor.insertContent(`${separator}${signatureHtml}`);
+        } else {
+            setEditorHtml(`${currentHtml}${separator}${signatureHtml}`);
+        }
         showToast("Podpis został wstawiony.", "success");
     } catch (err) {
         console.error('Signature insert failed', err);

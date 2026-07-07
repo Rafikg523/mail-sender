@@ -33,3 +33,7 @@ data/
 # OS
 .DS_Store
 Thumbs.db
+# Local deployment/private artifacts
+*.bak.*
+signatures/
+web/signatures/marcin_grzelak.html

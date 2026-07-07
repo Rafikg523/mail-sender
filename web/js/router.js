@@ -10,7 +10,7 @@ const ROUTES = [
         paths: ['/new_campaign.html'],
         key: 'newCampaign',
         nav: 'newCampaign',
-        module: './new_campaign.js',
+        module: './new_campaign.js?v=202607071200',
         requiresQuill: false
     },
     {
