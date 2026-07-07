@@ -1,4 +1,6 @@
 import os
+import base64
+import binascii
 import time
 import json
 import random
@@ -126,6 +128,38 @@ def truncate_error(message: str | None) -> str:
     return msg
 
 
+
+DATA_IMAGE_RE = re.compile(
+    r"(<img\b[^>]*?\bsrc=['\"])(data:image/([a-zA-Z0-9.+-]+);base64,([^'\"]+))(['\"][^>]*>)",
+    re.IGNORECASE,
+)
+
+
+def extract_inline_data_images(html_value: str) -> tuple[str, list[dict]]:
+    inline_images = []
+
+    def replace(match: re.Match) -> str:
+        subtype = (match.group(3) or 'png').lower()
+        encoded = re.sub(r'\s+', '', match.group(4) or '')
+        try:
+            data = base64.b64decode(encoded, validate=True)
+        except (binascii.Error, ValueError):
+            logging.warning('Invalid inline data image skipped')
+            return match.group(0)
+
+        cid = f"inline-{uuid.uuid4().hex}@mail-sender"
+        extension = 'jpg' if subtype == 'jpeg' else subtype.replace('+xml', '')
+        inline_images.append({
+            'cid': cid,
+            'data': data,
+            'subtype': subtype,
+            'filename': f"inline-{len(inline_images) + 1}.{extension}",
+        })
+        return f"{match.group(1)}cid:{cid}{match.group(5)}"
+
+    return DATA_IMAGE_RE.sub(replace, html_value or ''), inline_images
+
+
 def html_to_text(html_value: str) -> str:
     if not html_value:
         return ""
@@ -191,9 +225,21 @@ def build_message(job: dict, campaign: dict) -> EmailMessage:
     msg["To"] = job["to_email"]
     if campaign.get("cc_emails"):
         msg["Cc"] = campaign["cc_emails"]
-    plain_text = html_to_text(campaign["body"])
+    html_body, inline_images = extract_inline_data_images(campaign["body"])
+    plain_text = html_to_text(html_body)
     msg.set_content(plain_text, subtype="plain")
-    msg.add_alternative(campaign["body"], subtype="html")
+    msg.add_alternative(html_body, subtype="html")
+
+    if inline_images:
+        html_part = msg.get_payload()[-1]
+        for image in inline_images:
+            html_part.add_related(
+                image["data"],
+                maintype="image",
+                subtype=image["subtype"],
+                cid=f'<{image["cid"]}>',
+                filename=image["filename"],
+            )
 
     ctype, encoding = mimetypes.guess_type(job["file_path"])
     if not ctype:
