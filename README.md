@@ -44,10 +44,12 @@ Najważniejsze zmienne:
 | --- | --- |
 | `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD` | Dane bazy PostgreSQL. |
 | `DATABASE_URL` | Połączenie SQLAlchemy do PostgreSQL. |
-| `REDIS_URL` | Połączenie z Redisem. |
+| `REDIS_PASSWORD`, `REDIS_URL` | Hasło Redisa i adres połączenia. Hasło w URL musi być takie samo. |
+| `APP_PASSWORD` | Hasło operatora do panelu i nagłówka `X-API-Key`. Minimum 12 znaków, inne niż w przykładzie. |
+| `SESSION_SECRET` | Sekret podpisu ciasteczka sesji. Minimum 24 znaki, inne niż w przykładzie. |
 | `UPLOAD_DIR` | Katalog na przesłane pliki wewnątrz kontenerów. |
 | `DOMAIN` | Domyślna domena używana przy generowaniu adresów e-mail. |
-| `CORS_ALLOW_ORIGINS` | Dozwolone originy CORS, oddzielone przecinkami. Lokalnie może zostać `*`. |
+| `CORS_ALLOW_ORIGINS` | Dozwolone originy CORS, oddzielone przecinkami. Domyślnie `http://localhost:8081`. |
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM` | Konfiguracja serwera SMTP. |
 | `SMTP_DISABLED` | Ustaw `1`, aby uruchomić aplikację bez realnej wysyłki maili. |
 | `GLOBAL_MAX_SENDS_PER_MINUTE`, `GLOBAL_MAX_SENDS_PER_DAY` | Globalne limity wysyłki. |
@@ -110,7 +112,10 @@ Ta operacja usuwa dane bezpowrotnie.
 ## Bezpieczeństwo przed publikacją
 
 - Nie commituj pliku `.env`, haseł SMTP, tokenów ani prawdziwych list odbiorców.
-- Przed publicznym wdrożeniem ogranicz `CORS_ALLOW_ORIGINS` do konkretnych domen.
+- Przed pierwszym startem zmień `APP_PASSWORD`, `SESSION_SECRET`, `REDIS_PASSWORD`, `POSTGRES_PASSWORD` i hasło w `DATABASE_URL`. Aplikacja nie wstanie na wartościach z przykładu.
+- Panel loguje się hasłem operatora. Skrypty mogą wysyłać nagłówek `X-API-Key` z tym samym hasłem.
+- Porty Compose są związane z `127.0.0.1`. Nie zmieniaj tego na `0.0.0.0`, jeśli maszyna jest w sieci.
+- Zostaw `CORS_ALLOW_ORIGINS` na adresie panelu. `COOKIE_SECURE=1` ustaw dopiero za HTTPS.
 - Ustaw limity wysyłki, aby nie przekroczyć ograniczeń dostawcy SMTP.
 - Nie publikuj prawdziwych stopk, danych firmowych ani numerów telefonów w szablonach.
 - Sprawdź zgodność wysyłki z RODO, CAN-SPAM, ePrivacy i regulaminem dostawcy poczty.

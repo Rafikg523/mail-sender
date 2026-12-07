@@ -298,7 +298,12 @@ async function setupCCHistory() {
             const emails = await res.json();
             const datalist = document.getElementById('cc-history');
             if (datalist) {
-                datalist.innerHTML = emails.map(e => `<option value="${e}">`).join('');
+                datalist.replaceChildren();
+                emails.forEach((email) => {
+                    const option = document.createElement('option');
+                    option.value = String(email);
+                    datalist.appendChild(option);
+                });
             }
         }
     } catch (err) {

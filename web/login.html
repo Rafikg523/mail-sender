@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="pl">
+
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Mail Sender - Logowanie</title>
+  <link rel="icon" href="logo.png">
+  <link rel="stylesheet" href="style.css">
+</head>
+
+<body>
+  <main class="main-content" style="max-width: 420px; margin: 8vh auto; padding: 1.5rem;">
+    <h1>Logowanie</h1>
+    <p style="color: var(--text-muted);">Panel wysyłki jest dostępny dopiero po haśle operatora.</p>
+    <form id="login-form" class="card" style="padding: 1.25rem; display: grid; gap: 0.75rem;">
+      <label for="password">Hasło</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" required>
+      <button class="btn" type="submit">Wejdź</button>
+      <p id="login-error" class="hidden" style="color: var(--danger); margin: 0;"></p>
+    </form>
+  </main>
+  <script>
+    const form = document.getElementById('login-form');
+    const errorEl = document.getElementById('login-error');
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      errorEl.classList.add('hidden');
+      const password = document.getElementById('password').value;
+      const response = await fetch('/api/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password })
+      });
+      if (response.ok) {
+        window.location.href = 'index.html';
+        return;
+      }
+      errorEl.textContent = response.status === 429
+        ? 'Zbyt wiele prób. Spróbuj później.'
+        : 'Nieprawidłowe hasło.';
+      errorEl.classList.remove('hidden');
+    });
+  </script>
+</body>
+
+</html>
