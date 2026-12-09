@@ -53,7 +53,7 @@ Najważniejsze zmienne:
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM` | Konfiguracja serwera SMTP. |
 | `SMTP_DISABLED` | Ustaw `1`, aby uruchomić aplikację bez realnej wysyłki maili. |
 | `GLOBAL_MAX_SENDS_PER_MINUTE`, `GLOBAL_MAX_SENDS_PER_DAY` | Globalne limity wysyłki. |
-| `RETENTION_DAYS` | Liczba dni przechowywania historii i plików. |
+| `RETENTION_DAYS` | Liczba dni przechowywania historii i plików. `off` wyłącza usuwanie. |
 
 Przy pierwszym uruchomieniu publicznej kopii zostaw `SMTP_DISABLED=1`, dopóki nie sprawdzisz konfiguracji i limitów.
 
@@ -99,7 +99,7 @@ Projekt zawiera przykładowy plik `web/recipients.csv` z testowymi adresami. W r
 
 ## Czyszczenie historii
 
-Aplikacja usuwa kampanie i pliki starsze niż `RETENTION_DAYS` podczas startu kontenera `api`.
+Przy `RETENTION_DAYS=off` aplikacja nie usuwa kampanii. Dodatnia liczba dni usuwa starsze kampanie i pliki podczas startu kontenera `api`.
 
 Aby natychmiast usunąć całą historię, uruchom:
 

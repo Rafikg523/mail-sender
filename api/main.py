@@ -12,7 +12,7 @@ from bleach.css_sanitizer import CSSSanitizer
 from datetime import datetime, timedelta, timezone
 from typing import Optional, List, Dict, Any
 
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Request
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, FileResponse, StreamingResponse
 from pydantic import BaseModel
@@ -42,7 +42,14 @@ DATABASE_URL = os.environ["DATABASE_URL"]
 REDIS_URL = os.environ["REDIS_URL"]
 UPLOAD_DIR = os.environ.get("UPLOAD_DIR", "/data/uploads")
 DOMAIN = os.environ.get("DOMAIN", "gmail.com")
-RETENTION_DAYS = int(os.environ.get("RETENTION_DAYS", 30))
+
+def parse_retention_days(raw: str | None) -> int | None:
+    value = (raw if raw is not None else "off").strip().lower()
+    if value in {"", "off", "none", "disabled", "false"}:
+        return None
+    return int(value)
+
+RETENTION_DAYS = parse_retention_days(os.environ.get("RETENTION_DAYS"))
 MAX_FILE_SIZE_MB = int(os.environ.get("MAX_FILE_SIZE_MB", "25"))
 MAX_FILE_SIZE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024
 EVENT_STREAM_MAXLEN = int(os.environ.get("EVENT_STREAM_MAXLEN", "1000"))
@@ -466,7 +473,10 @@ def cleanup_temp_uploads() -> None:
             continue
 
 def cleanup_old_data():
-    """Delete campaigns and files older than RETENTION_DAYS"""
+    """Delete campaigns and files older than RETENTION_DAYS. None disables cleanup."""
+    if RETENTION_DAYS is None:
+        print("Retention disabled.")
+        return
     print(f"Running cleanup for data older than {RETENTION_DAYS} days...")
     try:
         with engine.begin() as conn:
@@ -1084,7 +1094,7 @@ def get_config():
     return {"domain": DOMAIN}
 
 @app.post("/api/parse-emails")
-def parse_emails(filenames: List[str]):
+def parse_emails(filenames: List[str] = Query(...)):
     """Parse filenames and return suggested emails"""
     result = {}
     for name in filenames:
