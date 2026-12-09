@@ -40,6 +40,7 @@ export class AppSidebar extends HTMLElement {
                     <a href="verified_emails.html" data-nav="verifiedEmails" class="nav-item ${activePage === 'verifiedEmails' ? 'active' : ''}">
                         Maile zweryfikowane
                     </a>
+                    <a href="login.html" id="logout-link" class="nav-item">Wyloguj</a>
                 </nav>
 
                 <div class="sidebar-section">
@@ -60,6 +61,19 @@ export class AppSidebar extends HTMLElement {
                 </div>
             </aside>
         `;
+
+        const logoutLink = this.querySelector('#logout-link');
+        if (logoutLink) {
+            logoutLink.addEventListener('click', async (event) => {
+                event.preventDefault();
+                try {
+                    await fetch(`${API_URL}/logout`, { method: 'POST' });
+                } catch (err) {
+                    console.error('Logout failed', err);
+                }
+                window.location.href = 'login.html';
+            });
+        }
 
         this.renderSentMessagesFromCache();
         this.startNotificationUpdates();

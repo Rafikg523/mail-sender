@@ -14,12 +14,14 @@ services:
       timeout: 3s
       retries: 20
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
 
   redis:
     restart: unless-stopped
     image: redis:7-alpine
-    command: [ "redis-server", "--appendonly", "yes" ]
+    command: [ "redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD}" ]
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD}
     volumes:
       - redisdata:/data
     healthcheck:
@@ -42,7 +44,7 @@ services:
     volumes:
       - uploads:/data/uploads
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
 
   worker:
     restart: unless-stopped
@@ -77,7 +79,7 @@ services:
     depends_on:
       - api
     ports:
-      - "8081:80"
+      - "127.0.0.1:8081:80"
 
 volumes:
   pgdata:

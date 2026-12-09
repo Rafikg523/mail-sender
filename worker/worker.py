@@ -44,10 +44,10 @@ DEFAULT_DELAY_VARIANCE_SECONDS = int(os.environ.get("DEFAULT_DELAY_VARIANCE_SECO
 EVENT_STREAM_MAXLEN = int(os.environ.get("EVENT_STREAM_MAXLEN", "1000"))
 SMTP_IDLE_TIMEOUT_SECONDS = int(os.environ.get("SMTP_IDLE_TIMEOUT_SECONDS", "300"))
 MAX_ERROR_LENGTH = int(os.environ.get("MAX_ERROR_LENGTH", "1000"))
-GLOBAL_SEND_MIN_INTERVAL_MS = int(os.environ.get("GLOBAL_SEND_MIN_INTERVAL_MS", "0"))
-GLOBAL_MAX_SENDS_PER_MINUTE = int(os.environ.get("GLOBAL_MAX_SENDS_PER_MINUTE", "0"))
-GLOBAL_MAX_SENDS_PER_DAY = int(os.environ.get("GLOBAL_MAX_SENDS_PER_DAY", "0"))
-WORKER_MAX_CAMPAIGN_THREADS = int(os.environ.get("WORKER_MAX_CAMPAIGN_THREADS", "0"))
+GLOBAL_SEND_MIN_INTERVAL_MS = int(os.environ.get("GLOBAL_SEND_MIN_INTERVAL_MS", "1000"))
+GLOBAL_MAX_SENDS_PER_MINUTE = int(os.environ.get("GLOBAL_MAX_SENDS_PER_MINUTE", "20"))
+GLOBAL_MAX_SENDS_PER_DAY = int(os.environ.get("GLOBAL_MAX_SENDS_PER_DAY", "500"))
+WORKER_MAX_CAMPAIGN_THREADS = int(os.environ.get("WORKER_MAX_CAMPAIGN_THREADS", "1"))
 
 engine = create_engine(DATABASE_URL, pool_pre_ping=True)
 redis_conn = Redis.from_url(REDIS_URL, decode_responses=True)
@@ -115,6 +115,7 @@ def rebuild_state_from_db(campaign_id: int) -> dict:
 
 _smtp_conn: smtplib.SMTP | None = None
 _smtp_last_used_ts: float = 0.0
+_smtp_lock = threading.Lock()
 
 
 def truncate_error(message: str | None) -> str:
@@ -176,12 +177,13 @@ def _get_smtp_conn() -> smtplib.SMTP:
 def send_smtp(msg: EmailMessage):
     if SMTP_DISABLED:
         return
-    try:
-        conn = _get_smtp_conn()
-        conn.send_message(msg)
-    except Exception:
-        _close_smtp()
-        raise
+    with _smtp_lock:
+        try:
+            conn = _get_smtp_conn()
+            conn.send_message(msg)
+        except Exception:
+            _close_smtp()
+            raise
 
 
 def build_message(job: dict, campaign: dict) -> EmailMessage:
@@ -214,6 +216,13 @@ def acquire_lock(campaign_id: int) -> str | None:
     if redis_conn.set(lock_key, lock_id, nx=True, px=LOCK_TTL_MS):
         return lock_id
     return None
+
+
+def refresh_lock(campaign_id: int, lock_id: str) -> None:
+    lock_key = f"campaign:{campaign_id}:lock"
+    current = redis_conn.get(lock_key)
+    if current == lock_id:
+        redis_conn.pexpire(lock_key, LOCK_TTL_MS)
 
 
 def release_lock(campaign_id: int, lock_id: str) -> None:
@@ -385,7 +394,8 @@ def reserve_global_send_slot() -> tuple[int, str]:
             reason = ""
         return max(0, wait_ms), reason
     except Exception:
-        return 0, ""
+        logging.exception("Licznik wysyłki niedostępny, wstrzymuję wysyłkę")
+        return 60_000, "rate_limit_unavailable"
 
 
 def process_campaign(campaign_id: int) -> None:
@@ -502,6 +512,7 @@ def process_campaign(campaign_id: int) -> None:
 
         # Send
         try:
+            refresh_lock(campaign_id, lock_id)
             msg = build_message(job, campaign)
             send_smtp(msg)
             sent_at = datetime.now(timezone.utc).isoformat()

@@ -1729,7 +1729,12 @@ function setupCCHistory() {
     if (!datalist) return;
 
     const history = JSON.parse(localStorage.getItem("cc_history") || "[]");
-    datalist.innerHTML = history.map(email => `<option value="${email}">`).join("");
+    datalist.replaceChildren();
+    history.forEach((email) => {
+        const option = document.createElement('option');
+        option.value = String(email);
+        datalist.appendChild(option);
+    });
 }
 
 function saveCCHistory(newEmailStr) {

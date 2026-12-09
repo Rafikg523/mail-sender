@@ -1,5 +1,19 @@
 export const API_URL = '/api';
 
+if (typeof window !== 'undefined' && !window.__mailSenderFetchPatched) {
+    const nativeFetch = window.fetch.bind(window);
+    window.fetch = async function (input, init) {
+        const response = await nativeFetch(input, init);
+        const url = typeof input === 'string' ? input : (input && input.url) || '';
+        const onLogin = /login\.html$/.test(window.location.pathname);
+        if (response.status === 401 && !onLogin && !url.includes('/api/login')) {
+            window.location.href = 'login.html';
+        }
+        return response;
+    };
+    window.__mailSenderFetchPatched = true;
+}
+
 // Toast Logic
 export function showToast(message, type = 'info') {
     let container = document.querySelector('.toast-container');

@@ -6,12 +6,13 @@ import hashlib
 import time
 import logging
 import shutil
+import threading
 import bleach
 from bleach.css_sanitizer import CSSSanitizer
 from datetime import datetime, timedelta, timezone
 from typing import Optional, List, Dict, Any
 
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Request
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, FileResponse, StreamingResponse
 from pydantic import BaseModel
@@ -19,6 +20,16 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.exc import IntegrityError
 from redis import Redis
 
+from shared.security import (
+    assert_deployment_env,
+    is_valid_email_address,
+    make_session_token,
+    normalize_email_address,
+    path_is_within,
+    secrets_equal,
+    session_token_ok,
+    split_address_list,
+)
 from shared.utils import (
     now_ms,
     campaign_queue_key,
@@ -31,7 +42,14 @@ DATABASE_URL = os.environ["DATABASE_URL"]
 REDIS_URL = os.environ["REDIS_URL"]
 UPLOAD_DIR = os.environ.get("UPLOAD_DIR", "/data/uploads")
 DOMAIN = os.environ.get("DOMAIN", "gmail.com")
-RETENTION_DAYS = int(os.environ.get("RETENTION_DAYS", 30))
+
+def parse_retention_days(raw: str | None) -> int | None:
+    value = (raw if raw is not None else "off").strip().lower()
+    if value in {"", "off", "none", "disabled", "false"}:
+        return None
+    return int(value)
+
+RETENTION_DAYS = parse_retention_days(os.environ.get("RETENTION_DAYS"))
 MAX_FILE_SIZE_MB = int(os.environ.get("MAX_FILE_SIZE_MB", "25"))
 MAX_FILE_SIZE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024
 EVENT_STREAM_MAXLEN = int(os.environ.get("EVENT_STREAM_MAXLEN", "1000"))
@@ -39,9 +57,20 @@ TEMP_UPLOAD_RETENTION_HOURS = int(os.environ.get("TEMP_UPLOAD_RETENTION_HOURS", 
 MAX_FILENAME_LENGTH = int(os.environ.get("MAX_FILENAME_LENGTH", "160"))
 CORS_ALLOW_ORIGINS = [
     origin.strip()
-    for origin in os.environ.get("CORS_ALLOW_ORIGINS", "*").split(",")
+    for origin in os.environ.get("CORS_ALLOW_ORIGINS", "http://localhost:8081").split(",")
     if origin.strip()
 ]
+APP_PASSWORD = os.environ.get("APP_PASSWORD", "")
+SESSION_SECRET = os.environ.get("SESSION_SECRET", "")
+SESSION_TTL_SECONDS = int(os.environ.get("SESSION_TTL_SECONDS", str(14 * 24 * 3600)))
+COOKIE_SECURE = os.environ.get("COOKIE_SECURE", "0") == "1"
+ENABLE_DOCS = os.environ.get("ENABLE_DOCS", "0") == "1"
+MAX_FILES_PER_REQUEST = int(os.environ.get("MAX_FILES_PER_REQUEST", "100"))
+MAX_TEMP_FILES = int(os.environ.get("MAX_TEMP_FILES", "200"))
+MAX_DELAY_FILE_COUNT = int(os.environ.get("MAX_DELAY_FILE_COUNT", "1000"))
+RETENTION_INTERVAL_SECONDS = int(os.environ.get("RETENTION_INTERVAL_SECONDS", "86400"))
+LOGIN_WINDOW_SECONDS = 15 * 60
+LOGIN_MAX_FAILURES = 20
 
 engine = create_engine(DATABASE_URL, pool_pre_ping=True)
 redis_conn = Redis.from_url(REDIS_URL, decode_responses=True)
@@ -52,7 +81,11 @@ MAX_RETRIES = int(os.environ.get("MAX_RETRIES", "3"))
 RETRY_BASE_SECONDS = int(os.environ.get("RETRY_BASE_SECONDS", "30"))
 RETRY_MAX_SECONDS = int(os.environ.get("RETRY_MAX_SECONDS", "300"))
 
-app = FastAPI()
+app = FastAPI(
+    docs_url="/docs" if ENABLE_DOCS else None,
+    redoc_url="/redoc" if ENABLE_DOCS else None,
+    openapi_url="/openapi.json" if ENABLE_DOCS else None,
+)
 
 app.add_middleware(
     CORSMiddleware,
@@ -61,6 +94,108 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+_login_failures: Dict[str, List[float]] = {}
+PUBLIC_PATHS = {"/health", "/api/login", "/api/logout"}
+
+
+def _client_ip(request: Request) -> str:
+    if request.client and request.client.host:
+        return request.client.host
+    return "unknown"
+
+
+def _too_many_login_failures(ip: str) -> bool:
+    now = time.time()
+    recent = [stamp for stamp in _login_failures.get(ip, []) if now - stamp < LOGIN_WINDOW_SECONDS]
+    _login_failures[ip] = recent
+    return len(recent) >= LOGIN_MAX_FAILURES
+
+
+def _record_login_failure(ip: str) -> None:
+    _login_failures.setdefault(ip, []).append(time.time())
+
+
+def _clear_login_failures(ip: str) -> None:
+    _login_failures.pop(ip, None)
+
+
+def request_is_authenticated(request: Request) -> bool:
+    api_key = request.headers.get("x-api-key") or ""
+    if secrets_equal(api_key, APP_PASSWORD):
+        return True
+    authorization = request.headers.get("authorization") or ""
+    if authorization.lower().startswith("bearer "):
+        token = authorization[7:].strip()
+        if secrets_equal(token, APP_PASSWORD):
+            return True
+    return session_token_ok(request.cookies.get("ms_session", ""), SESSION_SECRET)
+
+
+def normalize_cc_or_400(value: Optional[str]) -> Optional[str]:
+    if value is None:
+        return None
+    emails = split_address_list(value)
+    if not emails:
+        return ""
+    for email in emails:
+        if not is_valid_email_address(email):
+            raise HTTPException(400, "Nieprawidłowy adres DW")
+    unverified = list_unverified_emails(emails)
+    raise_if_unverified = unverified
+    if raise_if_unverified:
+        raise HTTPException(400, "Niezweryfikowane adresy DW: " + ", ".join(raise_if_unverified))
+    return ", ".join(emails)
+
+
+@app.middleware("http")
+async def require_operator_auth(request: Request, call_next):
+    if request.method == "OPTIONS":
+        return await call_next(request)
+    path = request.url.path.rstrip("/") or "/"
+    if path in PUBLIC_PATHS:
+        return await call_next(request)
+    if not request_is_authenticated(request):
+        return JSONResponse({"detail": "Wymagane logowanie"}, status_code=401)
+    return await call_next(request)
+
+
+class LoginRequest(BaseModel):
+    password: str
+
+
+@app.post("/api/login")
+def login(payload: LoginRequest, request: Request):
+    ip = _client_ip(request)
+    if _too_many_login_failures(ip):
+        raise HTTPException(429, "Zbyt wiele prób logowania")
+    if not secrets_equal(payload.password, APP_PASSWORD):
+        _record_login_failure(ip)
+        raise HTTPException(401, "Nieprawidłowe hasło")
+    _clear_login_failures(ip)
+    response = JSONResponse({"ok": True})
+    response.set_cookie(
+        "ms_session",
+        make_session_token(SESSION_SECRET, SESSION_TTL_SECONDS),
+        httponly=True,
+        samesite="lax",
+        secure=COOKIE_SECURE,
+        max_age=SESSION_TTL_SECONDS,
+        path="/",
+    )
+    return response
+
+
+@app.post("/api/logout")
+def logout():
+    response = JSONResponse({"ok": True})
+    response.delete_cookie("ms_session", path="/")
+    return response
+
+
+@app.get("/api/me")
+def me():
+    return {"ok": True}
 
 def emit_event(campaign_id: int, event_type: str, email_id: Optional[int] = None, payload: Optional[Dict[str, Any]] = None) -> None:
     fields: Dict[str, str] = {
@@ -234,7 +369,6 @@ CSS_SANITIZER = CSSSanitizer(allowed_css_properties=ALLOWED_CSS_PROPERTIES)
 
 FILENAME_SAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
 UPLOAD_ID_RE = re.compile(r"^[A-Za-z0-9._-]{8,200}$")
-EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
 
 
 def sanitize_html(value: str) -> str:
@@ -297,14 +431,6 @@ def sanitize_upload_id(upload_id: str) -> str:
     return upload_id
 
 
-def normalize_email_address(value: str) -> str:
-    return (value or "").strip().lower()
-
-
-def is_valid_email_address(value: str) -> bool:
-    return bool(EMAIL_RE.fullmatch(normalize_email_address(value)))
-
-
 def list_unverified_emails(emails: List[str]) -> List[str]:
     normalized: List[str] = []
     seen = set()
@@ -347,7 +473,10 @@ def cleanup_temp_uploads() -> None:
             continue
 
 def cleanup_old_data():
-    """Delete campaigns and files older than RETENTION_DAYS"""
+    """Delete campaigns and files older than RETENTION_DAYS. None disables cleanup."""
+    if RETENTION_DAYS is None:
+        print("Retention disabled.")
+        return
     print(f"Running cleanup for data older than {RETENTION_DAYS} days...")
     try:
         with engine.begin() as conn:
@@ -453,8 +582,25 @@ def init_db():
         );
         """))
 
+def _retention_loop() -> None:
+    interval = max(60, RETENTION_INTERVAL_SECONDS)
+    while True:
+        time.sleep(interval)
+        try:
+            cleanup_old_data()
+            cleanup_temp_uploads()
+        except Exception as exc:
+            print(f"Retention error: {exc}")
+
+
 @app.on_event("startup")
 def on_startup():
+    assert_deployment_env(
+        APP_PASSWORD,
+        SESSION_SECRET,
+        os.environ.get("REDIS_PASSWORD", ""),
+        DATABASE_URL,
+    )
     os.makedirs(UPLOAD_DIR, exist_ok=True)
     os.makedirs(os.path.join(UPLOAD_DIR, "temp"), exist_ok=True)
     init_db()
@@ -469,7 +615,7 @@ def on_startup():
     check_schema()
     cleanup_old_data()
     cleanup_temp_uploads()
-    # Scheduler runs as a separate service
+    threading.Thread(target=_retention_loop, name="retention", daemon=True).start()
 
 def check_schema():
     """Ensure additional columns exist for existing tables"""
@@ -506,6 +652,9 @@ def check_schema():
             conn.execute(text("ALTER TABLE email_job ALTER COLUMN status SET DEFAULT 'queued'"))
             conn.execute(text("UPDATE email_job SET status='queued' WHERE status='pending'"))
             conn.execute(text("UPDATE campaign SET status='running' WHERE status IN ('sending', 'processing')"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS idx_email_job_campaign ON email_job(campaign_id)"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS idx_email_job_to_email ON email_job(to_email)"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS idx_campaign_status_sched ON campaign(status, scheduled_for)"))
     except Exception as e:
         print(f"Schema update error (ignored if matches): {e}")
 
@@ -935,7 +1084,7 @@ def cc_history():
                 continue
             if email in seen:
                 continue
-            if re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
+            if is_valid_email_address(email):
                 seen.add(email)
                 emails.append(email)
     return emails
@@ -945,7 +1094,7 @@ def get_config():
     return {"domain": DOMAIN}
 
 @app.post("/api/parse-emails")
-def parse_emails(filenames: List[str]):
+def parse_emails(filenames: List[str] = Query(...)):
     """Parse filenames and return suggested emails"""
     result = {}
     for name in filenames:
@@ -1068,6 +1217,9 @@ async def pre_upload_file(
     
     temp_dir = os.path.join(UPLOAD_DIR, "temp")
     os.makedirs(temp_dir, exist_ok=True)
+    existing_temp = sum(1 for entry in os.scandir(temp_dir) if entry.is_file())
+    if existing_temp >= MAX_TEMP_FILES:
+        raise HTTPException(429, "Za dużo plików tymczasowych")
 
     safe_name = normalize_storage_filename(file.filename, "upload")
     ext = os.path.splitext(safe_name)[1]
@@ -1103,6 +1255,8 @@ def calculate_delays(
     duration_variance_seconds: int = 30
 ):
     """Calculate delay times with variance for each file"""
+    if file_count < 0 or file_count > MAX_DELAY_FILE_COUNT:
+        raise HTTPException(400, "Zbyt duża liczba plików")
     import random
     
     delays = []
@@ -1178,6 +1332,12 @@ def calculate_delays(
 
 @app.get("/health")
 def health():
+    try:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+        redis_conn.ping()
+    except Exception:
+        raise HTTPException(503, "Zależność niedostępna")
     return {"ok": True}
 
 # UWAGA: Zduplikowany endpoint /api/dashboard został usunięty
@@ -1203,7 +1363,7 @@ def create_preset(p: PresetCreate):
     with engine.begin() as conn:
         conn.execute(
             text("INSERT INTO presets (name, subject, body, cc_emails) VALUES (:name, :subject, :body, :cc_emails)"),
-            {"name": p.name, "subject": p.subject, "body": sanitize_html(p.body), "cc_emails": p.cc_emails}
+            {"name": p.name, "subject": p.subject, "body": sanitize_html(p.body), "cc_emails": normalize_cc_or_400(p.cc_emails)}
         )
     return {"ok": True}
 
@@ -1226,7 +1386,7 @@ def download_file(job_id: int):
         if not job:
             raise HTTPException(404, "Nie znaleziono zadania")
         
-        if not os.path.exists(job.file_path):
+        if not path_is_within(UPLOAD_DIR, job.file_path) or not os.path.isfile(job.file_path):
             raise HTTPException(404, "Plik nie istnieje na serwerze")
             
         filename = os.path.basename(job.file_path)
@@ -1310,7 +1470,7 @@ def update_campaign(
             
         if cc_emails is not None:
             updates.append("cc_emails=:cc_emails")
-            params["cc_emails"] = cc_emails
+            params["cc_emails"] = normalize_cc_or_400(cc_emails)
         
         # Send mode updates
         if send_mode is not None:
@@ -1568,6 +1728,9 @@ async def add_files_to_campaign(
         except json.JSONDecodeError:
             pass
 
+    if len(files) > MAX_FILES_PER_REQUEST:
+        raise HTTPException(400, "Za dużo plików w jednej kampanii")
+
     candidate_recipients: List[str] = []
     for f in files:
         custom_email = custom_emails.get(f.filename)
@@ -1724,6 +1887,8 @@ async def create_campaign(
             raise HTTPException(400, "Invalid preuploaded_files")
 
     files = files or []
+    if len(files) + len(preuploads) > MAX_FILES_PER_REQUEST:
+        raise HTTPException(400, "Za dużo plików w jednej kampanii")
     if not files and not preuploads:
         raise HTTPException(400, "Brak plików")
 
@@ -1766,6 +1931,8 @@ async def create_campaign(
     unverified = list_unverified_emails(candidate_recipients)
     if unverified:
         raise HTTPException(400, f"Niezweryfikowane maile: {', '.join(unverified)}")
+
+    cc_emails = normalize_cc_or_400(cc_emails)
 
     scheduled_dt = None
     status = "running"
